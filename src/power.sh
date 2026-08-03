@@ -11,106 +11,215 @@ SHUTDOWN_SIGNAL=0
 
 QEMU_PTY="$QEMU_DIR/qemu.pty"
 QEMU_END="$QEMU_DIR/qemu.end"
+ACPI_SOCKET="$QEMU_DIR/acpi.sock"
 CONSOLE_PID="$QEMU_DIR/console.pid"
 CONSOLE_SOCKET="$QEMU_DIR/console.sock"
+QEMU_START_PID="$QEMU_DIR/qemu.start.pid"
 
-_trap() {
+bootStatus() {
 
-  local func="$1"; shift
-  local sig
+  [ ! -s "$QEMU_PTY" ] && return 1
 
-  TRAP_PID=$BASHPID
+  if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
+    local line last recent
 
-  for sig; do
-    trap "$func $sig" "$sig"
-  done
+    line=$(grep -nE '^Booting from (Hard Disk|DVD/CD)' "$QEMU_PTY" | tail -1)
+    [ -z "$line" ] && return 1
 
-  return 0
-}
+    last="${line#*:}"
+    recent=$(tail -n +"${line%%:*}" "$QEMU_PTY")
 
-signalCode() {
+    grep -Fq "Loading FreeLoader..." <<< "$recent" && return 0
 
-  local sig="$1"
+    if grep -Fq \
+      -e "No bootable device." \
+      -e "BOOTMGR is missing" \
+      <<< "$recent"; then
+      return 2
+    fi
 
-  case "$sig" in
-    SIGHUP)  echo 129 ;;
-    SIGINT)  echo 130 ;;
-    SIGQUIT) echo 131 ;;
-    SIGABRT) echo 134 ;;
-    SIGTERM) echo 143 ;;
-    *)       echo 0 ;;
-  esac
+    if grep -Fq \
+      -e "Boot failed: not a bootable disk" \
+      -e "Boot failed: Could not read from CDROM" \
+      -e "Boot failed: could not read the boot disk" \
+      <<< "$recent"; then
+      return 5
+    fi
 
-  return 0
-}
+    if [[ "$last" == "Booting from Hard Disk"* ]]; then
+      return 3
+    fi
 
-displayReason() {
+    if [[ "$last" == "Booting from DVD/CD"* ]]; then
+      return 4
+    fi
 
-  local reason="$1"
-
-  case "$reason" in
-    129 ) echo "SIGHUP" ;;
-    130 ) echo "SIGINT" ;;
-    131 ) echo "SIGQUIT" ;;
-    134 ) echo "SIGABRT" ;;
-    143 ) echo "SIGTERM" ;;
-    * )   echo "$reason" ;;
-  esac
-
-  return 0
-}
-
-readQemuPid() {
-
-  local -n _pid="$1"
-
-  if [ ! -s "$QEMU_PID" ] || ! read -r _pid <"$QEMU_PID"; then
     return 1
   fi
 
-  return 0
-}
+  local line last recent
 
-bootFailed() {
+  line=$(grep -nE \
+    'BdsDxe: starting Boot[[:xdigit:]]{4} ' \
+    "$QEMU_PTY" | tail -1)
 
-  local fail=""
+  [ -z "$line" ] && return 1
 
-  if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
-    grep -Fq "No bootable device." "$QEMU_PTY" && fail="y"
-    grep -Fq "BOOTMGR is missing" "$QEMU_PTY" && fail="y"
+  last="${line#*:}"
+  recent=$(tail -n +"${line%%:*}" "$QEMU_PTY")
+
+  if [[ "$last" == *'"Windows Boot Manager"'* ]]; then
+    return 0
   fi
 
-  [ -n "$fail" ]
+  grep -Eq \
+    'BdsDxe: failed to start Boot[[:xdigit:]]{4} "UEFI QEMU .*DVD-ROM.*: Time out' \
+    <<< "$recent" && return 2
+
+  grep -Fq \
+    "BdsDxe: No bootable option or device was found." \
+    <<< "$recent" && return 2
+
+  grep -Fq "UEFI Interactive Shell" <<< "$recent" && return 2
+
+  grep -Eq \
+    -e '"UEFI QEMU .*DVD-ROM' \
+    -e 'CDROM\(' \
+    -e 'USB\(' \
+    <<< "$last" && return 4
+
+  return 1
 }
 
-boot() {
+waitForBoot() {
 
+  local pid="$1"
+  local timeout="${2:-30}"
+  local keySent=0
+  local pendingType=0
+  local pendingLine=""
+  local pendingDeadline=0
+  local keyDelay status marker
+  local deadline=$((SECONDS + timeout))
+  local screen="visit http://127.0.0.1:$WEB_PORT/ to view the screen..."
+
+  while isAlive "$pid"; do
+
+    if (( ! keySent )) && needsBootKey; then
+
+      if keyDelay=$(bootKeyDelay); then
+
+        if [[ "$keyDelay" == "0" ]]; then
+          if sendKey spc 0 500; then
+            keySent=1
+          fi
+        else
+          if sendKey spc "$keyDelay" 250 4 0.75; then
+            keySent=1
+          fi
+        fi
+
+      fi
+
+    fi
+
+    if bootStatus; then
+      status=0
+    else
+      status=$?
+    fi
+
+    case "$status" in
+
+      0) echo
+
+        if [[ "${DISPLAY,,}" == "web" ]] && ! disabled "${WEB:-Y}"; then
+          info "$(app) started successfully, $screen"
+        else
+          info "$(app) started successfully."
+        fi
+
+        echo && return 0 ;;
+
+      2) echo
+
+        error "$(app) could not boot, aborting..."
+        terminateQemu
+        return 0 ;;
+
+      3 | 4)
+
+        marker=$(getBootMarker)
+
+        if [[ "$marker" != "$pendingLine" ]] || (( status != pendingType )); then
+          pendingLine="$marker"
+          pendingType=$status
+
+          pendingDeadline=$((SECONDS + 6))
+        fi
+
+        if (( pendingDeadline > 0 && SECONDS >= pendingDeadline )); then
+          echo
+
+          if [[ "${DISPLAY,,}" == "web" ]] && ! disabled "${WEB:-Y}"; then
+            info "$(app) started successfully, $screen"
+          else
+            info "$(app) started successfully."
+          fi
+
+          echo && return 0
+        fi
+        ;;
+
+      5)
+
+        pendingType=0
+        pendingLine=""
+        pendingDeadline=0
+        ;;
+
+      *)
+
+        pendingType=0
+        pendingLine=""
+        pendingDeadline=0
+        ;;
+
+    esac
+
+    (( SECONDS >= deadline )) && break
+
+    sleep 0.25
+  done
+
+  isAlive "$pid" || return 0
   [ -f "$QEMU_END" ] && return 0
 
-  if [ -s "$QEMU_PTY" ]; then
-    if [ "$(stat -c%s "$QEMU_PTY")" -gt 7 ]; then
-      if ! bootFailed; then
-        info "$(app) started successfully, visit http://127.0.0.1:8006/ to view the screen..."
-        return 0
-      fi
-    fi
-  fi
-
   error "Timeout while waiting for QEMU to boot the machine, aborting..."
-  sKill "$QEMU_PID"
+  terminateQemu
 
   return 0
 }
 
 legacyBootReady() {
 
-  local last
-  local bios="Booting from Hard"
+  local line last recent
+  local hard="Booting from Hard"
+  local cdrom="Booting from DVD/CD"
 
-  last=$(grep "^Booting.*" "$QEMU_PTY" | tail -1)
-  [[ "${last,,}" != "${bios,,}"* ]] && return 1
-  grep -Fq "No bootable device." "$QEMU_PTY" && return 1
-  grep -Fq "BOOTMGR is missing" "$QEMU_PTY" && return 1
+  line=$(grep -n "^Booting.*" "$QEMU_PTY" | tail -1)
+  [ -z "$line" ] && return 1
+
+  last="${line#*:}"
+  recent=$(tail -n +"${line%%:*}" "$QEMU_PTY")
+
+  [[ "${last,,}" != "${hard,,}"* ]] && return 1
+
+  grep -Fq "Loading FreeLoader..." <<< "$recent" && return 0
+  grep -Fq "No bootable device." <<< "$recent" && return 1
+  grep -Fq "BOOTMGR is missing" <<< "$recent" && return 1
+  grep -Fq "Boot failed: not a bootable disk" <<< "$recent" && return 1
+  grep -Fq "Boot failed: could not read the boot disk" <<< "$recent" && return 1
 
   return 0
 }
@@ -125,24 +234,111 @@ ready() {
     return 1
   fi
 
-  local line="\"Windows Boot Manager\""
-  grep -Fq "$line" "$QEMU_PTY" && return 0
+  local last
+  last=$(grep -E \
+    'BdsDxe: starting Boot[[:xdigit:]]{4} ' \
+    "$QEMU_PTY" | tail -1)
+
+  grep -Eq \
+    'BdsDxe: starting Boot[[:xdigit:]]{4} "Windows Boot Manager" from .*HD\(' \
+    <<< "$last" && return 0
 
   return 1
 }
 
-forceKillQemu() {
+sendKey() {
 
-  local reason="$1"
-  local pid=""
-  local display
+  local key="$1"
+  local delay="${2:-0}"
+  local hold="${3:-100}"
+  local repeat="${4:-1}"
+  local interval="${5:-0}"
+  local i output
 
-  ! readQemuPid pid && return 0
-  ! isAlive "$pid" && return 0
+  [ ! -S "$ACPI_SOCKET" ] && return 1
+  [[ "$delay" != "0" ]] && sleep "$delay"
 
-  display=$(displayReason "$reason")
-  error "Forcefully terminating $(app), reason: $display..."
-  { disown "$pid" || :; kill -9 -- "$pid" || :; } 2>/dev/null
+  if ! output=$(
+    {
+      for ((i = 1; i <= repeat; i++)); do
+        printf 'sendkey %s %s\n' "$key" "$hold"
+
+        if (( i < repeat )); then
+          sleep "$interval"
+        fi
+      done
+    } | nc -q 1 -w 1 -U "$ACPI_SOCKET" 2>&1
+  ); then
+    return 1
+  fi
+
+  if grep -Eqi \
+    -e 'unknown command' \
+    -e 'unknown key' \
+    -e 'invalid parameter' \
+    -e 'invalid key' \
+    -e '^error:' \
+    <<< "$output"; then
+
+    warn "failed to send boot key through QEMU monitor!"
+
+    if enabled "${DEBUG:-}"; then
+      echo "$output"
+    fi
+
+    return 1
+  fi
+
+  return 0
+}
+
+supportsBootKey() {
+
+  local id="$1"
+
+  [[ "${id,,}" == "win"* ]]
+}
+
+needsBootKey() {
+
+  [ ! -s "$BOOT" ] && return 1
+  [[ "${BOOT,,}" != *".iso" ]] && return 1
+  [ -f "$STORAGE/windows.boot" ] && return 1
+
+  supportsBootKey "$DETECTED"
+}
+
+bootKeyDelay() {
+
+  [ ! -s "$QEMU_PTY" ] && return 1
+
+  if grep -Fq "Press any key to" "$QEMU_PTY"; then
+    echo 0
+    return 0
+  fi
+
+  if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
+    grep -Fq "Booting from DVD/CD" "$QEMU_PTY" || return 1
+  else
+    grep -Eq \
+      'BdsDxe: starting Boot[[:xdigit:]]{4} "UEFI QEMU .*DVD-ROM' \
+      "$QEMU_PTY" || return 1
+  fi
+
+  echo 0.5
+  return 0
+}
+
+getBootMarker() {
+
+  if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
+    grep -nE '^Booting from (Hard Disk|DVD/CD)' "$QEMU_PTY" | tail -1
+    return 0
+  fi
+
+  grep -nE \
+    'BdsDxe: starting Boot[[:xdigit:]]{4} ' \
+    "$QEMU_PTY" | tail -1
 
   return 0
 }
@@ -156,7 +352,7 @@ markWindowsBooted() {
   fi
 
   # Remove CD-ROM ISO after install
-  ! ready && return 0
+  ready || return 0
 
   if ! touch "$file"; then
     warn "failed to create Windows installation marker!"
@@ -176,72 +372,9 @@ markWindowsBooted() {
   return 0
 }
 
-cleanupHelpers() {
-
-  local pids=( "${SMB_PID:-}" "${NMB_PID:-}" "${DDN_PID:-}" \
-               "${TPM_PID:-}" "${WSD_PID:-}" "${WEB_PID:-}" \
-               "${AUX_PID:-}" "${AUDIO_PID:-}" "${CONSOLE_PID:-}" \
-               "${PASST_PID:-}" "${DNSMASQ_PID:-}" "${BALLOONING_PID:-}" )
-
-  mKill "${pids[@]}"
-
-  closeNetwork
-  return 0
-}
-
-startConsole() {
-
-  local cnt=0
-  local pid=""
-  local output="${1:-/dev/tty}"
-
-  rm -f -- "$CONSOLE_SOCKET" "$CONSOLE_PID"
-
-  if ! stty -icanon -echo isig -ixon min 1 time 0 </dev/tty; then
-    error "Failed to configure serial console terminal!"
-    return 1
-  fi
-
-  (
-    trap '' INT QUIT
-    exec nc -lU "$CONSOLE_SOCKET" </dev/tty >"$output"
-  ) &
-
-  pid=$!
-  echo "$pid" > "$CONSOLE_PID"
-
-  while [ ! -S "$CONSOLE_SOCKET" ]; do
-
-    if ! isAlive "$pid"; then
-      rm -f -- "$CONSOLE_PID"
-      error "Serial console relay exited unexpectedly!"
-      return 1
-    fi
-
-    sleep 0.02
-    cnt=$((cnt + 1))
-
-    if (( cnt > 100 )); then
-      error "Failed to start serial console relay!"
-      return 1
-    fi
-
-  done
-
-  return 0
-}
-
-stopConsole() {
-
-  mKill "$CONSOLE_PID"
-
-  return 0
-}
-
 finish() {
 
-  local reason=$1
-  local failed=0
+  local reason=$1 failed=0
 
   if [ ! -f "$QEMU_END" ] && (( reason != 0 )); then
     failed=1
@@ -255,9 +388,12 @@ finish() {
     markWindowsBooted
   fi
 
-  cleanupHelpers
+  cleanupHelpers \
+    "${SMB_PID:-}" \
+    "${NMB_PID:-}" \
+    "${DDN_PID:-}"
 
-  if ! waitPidFile "$QEMU_PID" 10; then
+  if ! waitQemuExit 10; then
     warn "Timed out while waiting for $(app) to exit!"
   fi
 
@@ -272,98 +408,29 @@ finish() {
   exit "$reason"
 }
 
-normalizeTimeout() {
-
-  local term_grace=3      # seconds before loop ends to send SIGTERM
-  local cleanup_grace=3   # seconds reserved after the loop for cleanup
-  local min
-
-  TIMEOUT=$(strip "$TIMEOUT")
-  if [[ ! "$TIMEOUT" =~ ^[0-9]+$ ]]; then
-    TIMEOUT=105
-  fi
-
-  if (( TIMEOUT >= 30 )); then
-    term_grace=5
-    cleanup_grace=5
-  elif (( TIMEOUT >= 15 )); then
-    term_grace=4
-    cleanup_grace=4
-  fi
-
-  min=$((term_grace + cleanup_grace + 1))
-  (( TIMEOUT < min )) && (( TIMEOUT = min ))
-
-  wait_until=$((TIMEOUT - cleanup_grace))
-  sigterm_at=$((wait_until - term_grace))
-
-  return 0
-}
-
-sendAcpiShutdown() {
-
-  [ ! -S "$QEMU_DIR/monitor.sock" ] && return 0
-
-  # Send ACPI shutdown signal
-  nc -q 1 -w 1 -U "$QEMU_DIR/monitor.sock" &> /dev/null <<<'system_powerdown' || :
-
-  return 0
-}
-
 abortDuringSetup() {
 
   local code="$1"
-  info "Cannot send ACPI signal during $(app) setup, aborting..."
 
-  sKill "$QEMU_PID"
+  if [[ "${DETECTED,,}" != "reactos" ]] || [ -n "${CUSTOM:-}" ]; then
+    info "Cannot send ACPI signal during $(app) setup, aborting..."
+  else
+    info "ReactOS LiveCD does not support ACPI shutdown, terminating..."
+  fi
 
-  if ! waitPidFile "$QEMU_PID" 5; then
+  terminateQemu
+
+  if ! waitQemuExit 10; then
     warn "Timed out while waiting for $(app) to exit!"
   fi
 
   finish "$code"
 }
 
-waitForShutdown() {
-
-  local cnt=0
-  local pid="$1"
-  local name="$APP"
-  local slp
-
-  while (( cnt <= wait_until && SHUTDOWN_SKIP == 0 )); do
-
-    sleep 1 &
-    slp=$!
-
-    # Stop waiting if the process has exited
-    ! isAlive "$pid" && break
-
-    # Workaround for stale/zombie QEMU pid file
-    [ ! -s "$QEMU_PID" ] && break
-
-    if (( cnt == sigterm_at )); then
-      info "${name^} is still running, sending SIGTERM... ($cnt/$wait_until)"
-      kill -15 -- "$pid" 2>/dev/null || :
-    elif (( cnt > 0 )); then
-      info "Waiting for $name to shut down... ($cnt/$wait_until)"
-    fi
-
-    sendAcpiShutdown
-
-    wait "$slp" || :
-    (( cnt++ ))
-
-  done
-
-  return 0
-}
-
-graceful_shutdown() {
+gracefulShutdown() {
 
   local sig="$1"
-  local pid=""
-  local code=0
+  local pid code
 
   [[ $BASHPID != "$TRAP_PID" ]] && return
 
@@ -388,8 +455,10 @@ graceful_shutdown() {
   echo && info "Received $sig signal, sending ACPI shutdown signal..."
 
   if ! readQemuPid pid; then
-    warn "QEMU PID file ($QEMU_PID) does not exist?"
-    finish "$code"
+    if ! interactive || ! waitQemuPid pid; then
+      warn "QEMU PID file does not exist?"
+      finish "$code"
+    fi
   fi
 
   if [ -z "$pid" ] || ! isAlive "$pid"; then
@@ -401,19 +470,19 @@ graceful_shutdown() {
     abortDuringSetup "$code"
   fi
 
-  normalizeTimeout
+  normalizeTimeout 105
   waitForShutdown "$pid"
 
   finish "$code"
 }
 
-! enabled "$SHUTDOWN" && return 0
+enabled "$SHUTDOWN" || return 0
 [ -n "${QEMU_TIMEOUT:-}" ] && TIMEOUT="$QEMU_TIMEOUT"
 
 if interactive; then
-  _trap graceful_shutdown SIGINT
+  _trap gracefulShutdown SIGINT
 fi
 
-_trap graceful_shutdown SIGTERM SIGHUP SIGABRT SIGQUIT
+_trap gracefulShutdown SIGTERM SIGHUP SIGABRT SIGQUIT
 
 return 0
