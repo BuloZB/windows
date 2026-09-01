@@ -3,368 +3,383 @@ set -Eeuo pipefail
 
 startWindows() {
 
-  parseVersion || return 58
-  parseLanguage || return 62
-  detectCustom || return 64
+  parseVersion || {
+    error "Failed to parse the Windows version!"
+    exit 58
+  }
 
-  if ! startInstall; then
-    bootWindows || return 66
+  parseLanguage || {
+    error "Failed to parse the Windows language!"
+    exit 62
+  }
+
+  detectCustom || {
+    error "Failed to scan for custom installation media!"
+    exit 64
+  }
+
+  html "Starting $APP..."
+
+  if needsInstall; then
+
+    startInstall || exit $?
+
+  else
+
+    bootWindows || exit $?
     return 0
+
   fi
 
   if ! hasImage "$ISO"; then
+
     if ! downloadImage "$ISO" "$VERSION" "$LANGUAGE"; then
-      removeIso "$ISO" && return 68
+      removeImage "$ISO" || :
+      exit 68
     fi
+
   fi
 
-  local extracted=0
   local boot="$BOOT"
   local dir="$TMP/unpack"
+  local handled=0 extracted=0
 
-  if resolveImage "$VERSION"; then
+  selectWindowsImage "$ISO" "$dir" "$boot" || exit $?
+  (( handled )) && return 0
 
-    if ! setImage; then
-      abortInstall "$dir" "$ISO" "$boot" || return 70
-      return 0
-    fi
+  configureMachine "$ISO" "$dir" "$boot" || exit $?
+  (( handled )) && return 0
 
-    if needsExtraction "$DETECTED" "$ISO"; then
-      if ! extractImage "$ISO" "$dir" "$VERSION"; then
-        removeIso "$ISO" && return 72
-      fi
+  prepareWindowsImage "$ISO" "$dir" "$boot" || exit $?
+  (( handled )) && return 0
 
-      extracted=1
-    fi
+  finishInstall "$BOOT" "N" "$boot" || exit 100
 
+  return 0
+}
+
+needsInstall() {
+
+  local file boot iso
+
+  if isCustomImage; then
+    iso="$BOOT"
   else
-
-    local detect_rc=0
-    detectIsoImage "$ISO" || detect_rc=$?
-
-    case "$detect_rc" in
-
-      0 ) ;;
-      1 )
-  
-        if ! extractImage "$ISO" "$dir" "$VERSION"; then
-          removeIso "$ISO" && return 74
-        fi
-
-        extracted=1
-
-        if ! detectImage "$dir"; then
-          abortInstall "$dir" "$ISO" "$boot" || return 76
-          return 0
-        fi ;;
-
-      * )
-        abortInstall "$dir" "$ISO" "$boot" || return 76
-        return 0 ;;
-
-    esac
-
+    file=$(getInstallFile) || exit $?
+    boot=$(getBootFile "$file") || exit $?
+    iso="$STORAGE/$boot"
   fi
 
-  local desc
-  if ! desc=$(printVariant "$DETECTED" "$DETECTED"); then
-    abortInstall "$dir" "$ISO" "$boot" || return 78
+  local previousBase
+  previousBase=$(readBase) || exit $?
+
+  if [ -n "$previousBase" ] && [[ "${STORAGE,,}/${previousBase,,}" != "${iso,,}" ]]; then
+
+    # Removing custom installation media does not invalidate an installation
+    # that has already completed successfully.
+    if [[ "${previousBase,,}" == "windows."* ]] &&
+      [[ "${iso,,}" != "${STORAGE,,}/windows."* ]] && hasCompletedInstall; then
+      info "Detected that your custom .iso file was removed, will be ignored."
+      return 1
+    fi
+
     return 0
   fi
 
-  if ! setMachine "$DETECTED" "$ISO" "$dir" "$desc"; then
-    abortInstall "$dir" "$ISO" "$boot" || return 80
-    return 0
+  if [ -n "$previousBase" ] && hasSystemImage; then
+    return 1
   fi
 
-  if ! restoreMachineState; then
-    abortInstall "$dir" "$ISO" "$boot" || return 82
-    return 0
-  fi
-
-  if bootDirect "$DETECTED"; then
-    abortInstall "$dir" "$ISO" "$boot" || return 83
-    return 0
-  fi
-
-  if canUseSetupImage "$DETECTED" "$ISO"; then
-
-    if ! stageSetup "$XML" "$LANGUAGE" "$TMP/setup"; then
-      abortInstall "$dir" "$ISO" "$boot" || return 84
-      return 0
-    fi
-
-    if ! createSetupImage "$TMP/setup" "$STORAGE/setup.img"; then
-      exit 86
-    fi
-
-    useOriginalImage "$ISO" || return 88
-
-  else
-
-    if (( ! extracted )); then
-      if ! extractImage "$ISO" "$dir" "$VERSION"; then
-        removeIso "$ISO" && return 90
-      fi
-    fi
-
-    if ! prepareImage "$ISO" "$dir"; then
-      abortInstall "$dir" "$ISO" "$boot" || return 92
-      return 0
-    fi
-
-    if ! updateImage "$dir" "$XML" "$LANGUAGE"; then
-      abortInstall "$dir" "$ISO" "$boot" || return 94
-      return 0
-    fi
-
-    removeImage "$ISO" || return 96
-    buildImage "$dir" || return 98
-
-  fi
-
-  finishInstall "$BOOT" "N" "$boot" || return 100
+  hasData && hasBootMarker && return 1
 
   return 0
 }
 
 bootWindows() {
 
-  restoreMachineState || return 1
-  restoreBootMode || return 1
-  restoreMachine || return 1
-  reserveSambaPorts || return 1
+  setBoot || return $?
+  cleanupTemp || return $?
+
+  local previousBase
+  previousBase=$(readBase) || return $?
+
+  cleanupSource "$previousBase" || return $?
+  selectBoot "$BOOT" "$previousBase" || return $?
+
+  if ! restoreMachineState; then
+    error "Failed to restore the saved machine state!"
+    return 66
+  fi
+
+  if ! restoreBootMode; then
+    error "Failed to restore the saved boot mode!"
+    return 66
+  fi
+
+  if ! restoreMachine; then
+    error "Failed to restore the saved machine type!"
+    return 66
+  fi
+
+  if ! reserveSambaPorts; then
+    error "Failed to reserve Samba ports!"
+    return 66
+  fi
 
   return 0
 }
 
 startInstall() {
 
-  html "Starting $APP..."
-
-  if [ -z "$CUSTOM" ]; then
-
-    local file="${VERSION//\//}.iso"
-
-    if [[ "${VERSION,,}" == "http"* ]]; then
-
-      file=$(basename "${VERSION%%\?*}")
-      printf -v file '%b' "${file//%/\\x}"
-      file="${file//[!A-Za-z0-9._-]/_}"
-
-    else
-
-      local language
-      language=$(getLanguage "$LANGUAGE" "culture")
-      language="${language%%-*}"
-
-      if [ -n "$language" ] && [[ "${language,,}" != "en" ]]; then
-        file="${VERSION//\//}_${language,,}.iso"
-      fi
-
-    fi
-
-    BOOT="$STORAGE/$file"
-
-    REUSED_ISO=""
-    [ -s "$BOOT" ] && REUSED_ISO="Y"
-
-    # Use the suggested answer file for a new automatic download. When an
-    # existing ISO is reused, leave DETECTED empty so its actual image can
-    # be inspected instead.
-    if [ -n "$DETECTED" ]; then
-      DETECTED_ORG="Y"
-    elif [ -z "$REUSED_ISO" ]; then
-      DETECTED="$SUGGEST"
-    fi
-
-  fi
-
-  TMP="$STORAGE/tmp"
-
-  if ! rm -rf -- "$TMP"; then
-    error "Failed to remove directory \"$TMP\" !"
-    exit 50
-  fi
-
-  local setup="$STORAGE/setup.img"
-
-  if ! rm -f -- "$setup" "${setup}.tmp"; then
-    error "Failed to remove setup image \"$setup\" !"
-    exit 50
-  fi
+  setBoot || return $?
+  cleanupTemp || return $?
 
   local previousBase
-  if ! previousBase=$(readState "base"); then
-    error "Failed to read the previous installation state!"
-    exit 50
-  fi
+  previousBase=$(readBase) || return $?
 
-  skipInstall "$BOOT" "$previousBase" && return 1
-
-  if [ -z "$previousBase" ] && hasDisk; then
-    if ! backup ""; then
-      warn "the backup was incomplete, continuing with installation..."
-    fi
-  fi
+  cleanupSource "$previousBase" || return $?
+  cleanupInstall "$BOOT" "$previousBase" || return $?
 
   if ! makeDir "$TMP"; then
     error "Failed to create directory \"$TMP\" !"
-    exit 50
+    return 50
   fi
 
-  if [ -z "$CUSTOM" ]; then
+  if ! isCustomImage; then
 
-    ISO=$(basename "$BOOT")
-    ISO="$TMP/$ISO"
-
-    if [ -f "$BOOT" ] && [ -s "$BOOT" ]; then
-      if ! mv -f -- "$BOOT" "$ISO"; then
-        error "Failed to move ISO file from \"$BOOT\" to \"$ISO\" !"
-        exit 50
-      fi
+    if hasImage "$BOOT"; then
+      ISO="$TMP/$(basename "$BOOT")"
+    else
+      local file
+      file=$(getInstallFile) || return $?
+      ISO="$TMP/$file"
     fi
 
   fi
 
-  if ! rm -f -- "$BOOT"; then
-    error "Failed to remove ISO file \"$BOOT\" !"
-    exit 50
+  cleanupStorage "$BOOT" || return $?
+
+  if ! isCustomImage && ! isURL "$VERSION"; then
+    checkMemory "$VERSION" || return 67
+    setDiskMinimum "$VERSION" || return 67
   fi
 
-  if ! find "$STORAGE" -maxdepth 1 -type f -iname 'data.*' -not -iname '*.iso' -delete; then
-    error "Failed to remove obsolete disk files from \"$STORAGE\" !"
-    exit 50
-  fi
-
-  if ! find "$STORAGE" -maxdepth 1 -type f -iname 'windows.*' -not -iname '*.iso' -delete; then
-    error "Failed to remove obsolete Windows files from \"$STORAGE\" !"
-    exit 50
-  fi
-
-  if ! find "$STORAGE" -maxdepth 1 -type f \( -iname '*.rom' -or -iname '*.vars' \) -delete; then
-    error "Failed to remove obsolete firmware files from \"$STORAGE\" !"
-    exit 50
+  # Work from the temporary directory so the persistent source path can
+  # later contain either the preserved ISO or the rebuilt installation image.
+  if ! isCustomImage && hasImage "$BOOT"; then
+    if ! mv -f -- "$BOOT" "$ISO"; then
+      error "Failed to move ISO file from \"$BOOT\" to \"$ISO\" !"
+      return 50
+    fi
   fi
 
   return 0
 }
 
-abortInstall() {
+selectWindowsImage() {
 
-  local dir="$1"
-  local iso="$2"
+  local iso="$1"
+  local dir="$2"
   local boot="$3"
-  local efi efi32 efi64
 
-  [[ "${iso,,}" == *".esd" ]] && exit 60
-  enabled "${UNPACK:-}" && exit 60
+  XML=""
+  SYSTEM=""
+  FB="falling back to manual installation!"
 
-  if [[ "${PLATFORM,,}" == "x64" ]] && [ -d "$dir" ]; then
+  normalizeDetected || :
 
-    efi=$(find "$dir" -maxdepth 1 -type d -iname efi -print -quit)
-    efi32=$(find "$dir" -maxdepth 3 -type f \
-      -ipath '*/efi/boot/bootia32.efi' -print -quit)
-    efi64=$(find "$dir" -maxdepth 3 -type f \
-      -ipath '*/efi/boot/bootx64.efi' -print -quit)
+  if [ -n "$DETECTED" ]; then
 
-    if [ -z "$efi" ] ||
-      { [ -n "$efi32" ] && [ -z "$efi64" ]; }; then
+    if ! setImage; then
+      error "Failed to configure the detected Windows image!"
+      return 70
+    fi
 
-      writeState "mode" "windows_legacy" || return 1
-      restoreBootMode || return 1
+    if ! needsExtraction "$iso"; then
+
+      needsPreparation "$DETECTED" || return 0
 
     fi
 
-  fi
-
-  if [ -n "$CUSTOM" ]; then
-    BOOT="$iso"
-    REMOVE="N"
-  else
-    if [[ "$iso" != "$BOOT" ]]; then
-      if ! mv -f "$iso" "$BOOT"; then
-        error "Failed to move ISO file: $iso" && return 1
-      fi
+    if ! extractImage "$iso" "$dir" "$VERSION"; then
+      error "Failed to extract the Windows installation image!"
+      removeImage "$iso" || :
+      return 72
     fi
+
+    extracted=1
+    return 0
+
   fi
 
-  finishInstall "$BOOT" "Y" "$boot" && return 0
-  return 1
+  # Inspect unknown bootable media directly before falling back to extraction.
+  if ! needsExtraction "$iso"; then
+
+    detectIsoImage "$iso" && return 0
+
+    local rc=$?
+    if (( rc != 1 )); then
+      error "Failed to inspect the Windows installation ISO!"
+      return 76
+    fi
+
+  elif [[ "${iso,,}" == *.esd ]]; then
+
+    detectESDImage "$iso" && return 0
+    error "Failed to inspect the Windows installation ESD!"
+    return 76
+
+  fi
+
+  if ! extractImage "$iso" "$dir" "$VERSION"; then
+    error "Failed to extract the Windows installation image!"
+    removeImage "$iso" || :
+    return 74
+  fi
+
+  extracted=1
+
+  detectImage "$dir" && return 0
+
+  local rc=$?
+  if (( rc != 1 )); then
+    error "Failed to detect the extracted Windows installation image!"
+    return 76
+  fi
+
+  skipUnattended "$dir" "$iso" "$boot" || {
+    error "Failed to fall back to manual installation!"
+    return 76
+  }
+
+  handled=1
+  return 0
 }
 
-useOriginalImage() {
+configureMachine() {
 
   local iso="$1"
+  local dir="$2"
+  local boot="$3"
 
-  if [ -n "$CUSTOM" ]; then
-    BOOT="$iso"
-    REMOVE="N"
-    return 0
+  local desc
+  desc=$(printVariant "$DETECTED" "$DETECTED") || return 78
+
+  if ! checkMemory "$DETECTED"; then
+
+    if ! isCustomImage; then
+      useOriginalImage "$iso" || {
+        error "Failed to preserve the original installation image!"
+        return 79
+      }
+    fi
+
+    return 79
   fi
 
-  if [[ "$iso" != "$BOOT" ]]; then
-    if ! mv -f -- "$iso" "$BOOT"; then
-      error "Failed to move ISO file: $iso"
-      return 1
-    fi
+  setDiskMinimum "$DETECTED" || return 79
+
+  if ! setMachine "$DETECTED" "$iso" "$dir" "$desc"; then
+    error "Failed to configure the virtual machine for $desc!"
+    return 80
+  fi
+
+  if ! restoreMachineState; then
+    error "Failed to restore the saved machine state!"
+    return 82
+  fi
+
+  if ! supportsUnattended "$DETECTED"; then
+
+    skipUnattended "$dir" "$iso" "$boot" "N" || {
+      error "Failed to fall back to manual installation!"
+      return 83
+    }
+  
+    handled=1
+    return 0
+
   fi
 
   return 0
 }
 
-skipInstall() {
+prepareWindowsImage() {
 
   local iso="$1"
-  local previousBase="$2"
-  local boot="$STORAGE/windows.boot"
+  local dir="$2"
+  local boot="$3"
 
-  if [ -n "$previousBase" ]; then
-    if [[ "${STORAGE,,}/${previousBase,,}" != "${iso,,}" ]]; then
+  if [ -n "$SYSTEM" ]; then
 
-      if ! hasDisk; then
+    hasImage "$SYSTEM" || {
+      error "Failed to find the generated Windows system image!"
+      return 94
+    }
 
-        if ! rm -f -- "$STORAGE/$previousBase"; then
-          error "Failed to remove ISO file \"$STORAGE/$previousBase\" !"
-          exit 50
-        fi
+    removeImage "$iso" || {
+      error "Failed to remove the source installation image!"
+      return 96
+    }
 
-        return 1
+    BOOT="$SYSTEM"
+    return 0
 
-      fi
-
-      local method
-
-      if [[ "${iso,,}" == "${STORAGE,,}/windows."* ]]; then
-        method="your custom .iso file was changed"
-      else
-        if [[ "${previousBase,,}" != "windows."* ]]; then
-          method="the VERSION variable was changed"
-        else
-          method="your custom .iso file was removed"
-
-          if [ -f "$boot" ] && hasData; then
-            info "Detected that $method, will be ignored."
-            return 0
-          fi
-
-        fi
-      fi
-
-      info "Detected that $method, a backup of your previous installation will be saved..."
-
-      if ! backup "$STORAGE/$previousBase"; then
-        warn "the backup was incomplete, continuing with installation..."
-      fi
-
-      return 1
-
-    fi
   fi
 
-  [ -f "$boot" ] && hasData && return 0
+  # Keep all run-specific automation on the setup image for XML-capable media.
+  if supportsXML "$DETECTED"; then
 
-  return 1
+    if ! createOverlay "$XML" "$LANGUAGE" "$TMP/setup"; then
+      error "Failed to create the Windows setup overlay!"
+      return 84
+    fi
+
+    if ! createSetupImage "$TMP/setup" "$STORAGE/setup.img"; then
+      error "Failed to create the Windows setup image!"
+      return 86
+    fi
+
+    # Bootable ISOs can be reused unchanged with the generated setup image.
+    if (( ! extracted )); then
+
+      useOriginalImage "$iso" || {
+        error "Failed to preserve the original installation image!"
+        return 88
+      }
+
+      return 0
+    fi
+
+  fi
+
+  # Extracted modern sources and SIF-based legacy media require a clean rebuild.
+  if (( ! extracted )); then
+
+    if ! extractImage "$iso" "$dir" "$VERSION"; then
+      error "Failed to extract the Windows installation image!"
+      removeImage "$iso" || :
+      return 90
+    fi
+  
+  fi
+
+  if ! prepareImage "$iso" "$dir"; then
+    error "Failed to prepare the Windows installation image!"
+    return 92
+  fi
+
+  removeImage "$iso" || {
+    error "Failed to remove the source installation image!"
+    return 96
+  }
+
+  buildImage "$dir" || {
+    error "Failed to build the Windows installation image!"
+    return 98
+  }
+
+  return 0
 }
 
 finishInstall() {
@@ -372,9 +387,10 @@ finishInstall() {
   local iso="$1"
   local aborted="$2"
   local boot="$3"
-  local base
 
-  if [ ! -s "$iso" ] || [ ! -f "$iso" ]; then
+  local base file bios target
+
+  if ! hasImage "$iso"; then
     error "Failed to find ISO file: $iso" && return 1
   fi
 
@@ -384,85 +400,501 @@ finishInstall() {
     fi
   fi
 
-  local file="$STORAGE/windows.ver"
-  cp -f /etc/version "$file" || return 1
+  file="$(stateFile "ver")"
+  cp -f /etc/version "$file" || {
+    error "Failed to save the Windows installation version!"
+    return 1
+  }
 
   if ! setOwner "$file"; then
     warn "Failed to set the owner for \"$file\" !"
   fi
 
   if [[ "$boot" == "$STORAGE/"* ]]; then
-    if [[ "$aborted" != [Yy1]* ]] || [ -z "$CUSTOM" ]; then
+    if [[ "$aborted" != [Yy1]* ]] || ! isCustomImage; then
+
       base=$(basename "$boot")
-      writeState "base" "$base" || return 1
+      writeState "base" "$base" || {
+        error "Failed to save the Windows installation source!"
+        return 1
+      }
+
     fi
   fi
 
-  if [[ "${PLATFORM,,}" == "x64" ]]; then
-    if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
+  if isPlatform "x64"; then
+    if isLegacyBoot; then
 
-      writeState "mode" "$BOOT_MODE" || return 1
+      writeState "mode" "$BOOT_MODE" || {
+        error "Failed to save the Windows boot mode!"
+        return 1
+      }
 
     else
 
-      local secure=0
+      # Aborted Win11 installs boot without any answer file present,
+      # so enable Secure Boot and TPM to satisfy its hardware checks.
+      if enabled "$aborted" || enabled "$MANUAL"; then
 
-      # Enable secure boot + TPM on manual installs as Win11 requires
-      if enabled "$MANUAL" || [[ "$aborted" == [Yy1]* ]]; then
-        [[ "${DETECTED,,}" == "win11"* ]] && secure=1
-      fi
+        if [[ "${DETECTED,,}" == "win11"* ]]; then
 
-      if (( secure )); then
-        BOOT_MODE="windows_secure"
-        writeState "mode" "$BOOT_MODE" || return 1
+          BOOT_MODE="windows_secure"
+          writeState "mode" "$BOOT_MODE" || {
+            error "Failed to save the Windows boot mode!"
+            return 1
+          }
+
+        fi
       fi
 
     fi
   fi
 
-  reserveSambaPorts || return 1
+  reserveSambaPorts || {
+    error "Failed to reserve Samba ports!"
+    return 1
+  }
 
-  rm -rf "$TMP"
+  if [ -n "$SYSTEM" ]; then
+
+    if [[ "$SYSTEM" == "$TMP/"* ]]; then
+
+      if ! mv -f -- "$SYSTEM" "$(stateFile "img")"; then
+        error "Failed to finalize the Windows system image!"
+        return 1
+      fi
+
+      BOOT="$(stateFile "img")"
+
+    else
+
+      if ! hasImage "$SYSTEM"; then
+        error "Failed to find the Windows system image!"
+        return 1
+      fi
+
+      writeState "system" "$SYSTEM" || {
+        error "Failed to save the Windows system image!"
+        return 1
+      }
+
+      BOOT="$SYSTEM"
+    fi
+
+    if ! setOwner "$BOOT"; then
+      warn "failed to set the owner for \"$BOOT\" !"
+    fi
+
+  fi
+
+  if [ -n "${BIOS:-}" ]; then
+
+    bios="$(stateFile "bios")"
+    target="${bios}.tmp"
+
+    if ! cp -f -- "$BIOS" "$target"; then
+      rm -f -- "$target"
+      error "Failed to copy the BIOS file!"
+      return 1
+    fi
+
+    if ! mv -f -- "$target" "$bios"; then
+      rm -f -- "$target"
+      error "Failed to finalize the BIOS file!"
+      return 1
+    fi
+
+    BIOS="$bios"
+
+    if ! setOwner "$BIOS"; then
+      warn "failed to set the owner for \"$BIOS\" !"
+    fi
+
+  fi
+
+  if ! rm -rf -- "$TMP"; then
+    error "Failed to remove directory \"$TMP\" !"
+    return 1
+  fi
+
   return 0
 }
 
-findFile() {
+skipUnattended() {
 
-  local dir file base
-  local fname="$1"
-  local boot="$STORAGE/windows.boot"
+  local dir="$1"
+  local iso="$2"
+  local boot="$3"
+  local aborted="${4:-Y}"
 
-  dir=$(find / -maxdepth 1 -type d -iname "$fname" -print -quit)
-  [ ! -d "$dir" ] && dir=$(find "$STORAGE" -maxdepth 1 -type d -iname "$fname" -print -quit)
+  local efi efi32 efi64
 
-  if [ -d "$dir" ]; then
-    if ! hasData || [ ! -f "$boot" ]; then
-      error "The bind $dir maps to a file that does not exist!" && return 1
+  # Standalone ESD files and nested archives are not directly bootable media,
+  # so they cannot use the manual-install fallback.
+  if needsExtraction "$iso"; then
+    error "Failed to boot \"$iso\" because it is not a directly bootable ISO image!"
+    return 1
+  fi
+
+  # When automatic preparation fails, inspect extracted media to determine
+  # whether it can still be booted manually using legacy firmware.
+  if enabled "$aborted" && isPlatform "x64" && [ -d "$dir" ]; then
+
+    efi=$(find "$dir" -maxdepth 1 -type d -iname efi -print -quit) || return 1
+    efi32=$(find "$dir" -maxdepth 3 -type f -ipath '*/efi/boot/bootia32.efi' -print -quit) || return 1
+    efi64=$(find "$dir" -maxdepth 3 -type f -ipath '*/efi/boot/bootx64.efi' -print -quit) || return 1
+
+    if [ -z "$efi" ] || { [ -n "$efi32" ] && [ -z "$efi64" ]; }; then
+
+      writeState "mode" "windows_legacy" || return 1
+      restoreBootMode || return 1
+
+    fi
+
+  fi
+
+  # Preserve custom media in place. Downloaded or reused media must be moved
+  # back to persistent storage before the manual fallback is started.
+  useOriginalImage "$iso" || return 1
+
+  finishInstall "$BOOT" "$aborted" "$boot" && return 0
+  return 1
+}
+
+readBase() {
+
+  local previousBase
+  if ! previousBase=$(readState "base"); then
+    error "Failed to read the previous installation state!"
+    return 50
+  fi
+
+  # Older releases stored the original download name in windows.base. Current
+  # releases store an ISO source identity, so migrate legacy state once.
+  if [ -n "$previousBase" ] && [[ "${previousBase,,}" != *.iso ]]; then
+
+    if isCompressed "$previousBase" || [[ "${previousBase,,}" == *.esd ]]; then
+      previousBase="${previousBase%.*}"
+    fi
+
+    [ -n "$previousBase" ] || previousBase="download"
+    previousBase+=".iso"
+
+    if ! writeState "base" "$previousBase"; then
+      error "Failed to migrate the previous installation state!"
+      return 50
+    fi
+
+  fi
+
+  printf '%s\n' "$previousBase"
+  return 0
+}
+
+setBoot() {
+
+  local file boot
+
+  if ! isCustomImage; then
+
+    file=$(getInstallFile) || return $?
+    boot=$(getBootFile "$file") || return $?
+
+    BOOT="$STORAGE/$boot"
+
+  fi
+
+  return 0
+}
+
+selectBoot() {
+
+  local iso="$1"
+  local previousBase="$2"
+
+  [ -n "$previousBase" ] || return 0
+  [[ "${STORAGE,,}/${previousBase,,}" == "${iso,,}" ]] || return 0
+
+  local system
+  if system=$(getSystemImage); then
+    BOOT="$system"
+  fi
+
+  return 0
+}
+
+getInstallFile() {
+
+  local file="${VERSION//\//}.iso"
+
+  if isURL "$VERSION"; then
+
+    file=$(basename "${VERSION%%[\?#]*}")
+    printf -v file '%b' "${file//%/\\x}"
+    file="${file//[!A-Za-z0-9._-]/_}"
+
+  else
+
+    local language
+    if ! language=$(getLanguage "$LANGUAGE" "culture"); then
+      error "Failed to determine the Windows language!"
+      return 62
+    fi
+
+    language="${language%%-*}"
+
+    if [ -n "$language" ] && [[ "${language,,}" != "en" ]]; then
+      file="${VERSION//\//}_${language,,}.iso"
+    fi
+
+  fi
+
+  printf '%s\n' "$file"
+  return 0
+}
+
+getBootFile() {
+
+  local file="$1"
+  local boot="$file"
+
+  if isURL "$VERSION"; then
+
+    if isCompressed "$VERSION" || [[ "${boot,,}" == *.esd ]]; then
+      boot="${boot%.*}"
+    fi
+
+    [ -n "$boot" ] || boot="download"
+    [[ "${boot,,}" == *.iso ]] || boot+=".iso"
+
+    case "${boot,,}" in
+      "windows."* )
+        error "The download filename \"$file\" uses the reserved \"windows.*\" namespace!"
+        return 58 ;;
+    esac
+
+  fi
+
+  printf '%s\n' "$boot"
+  return 0
+}
+
+cleanupTemp() {
+
+  TMP="$STORAGE/tmp"
+
+  if ! rm -rf -- "$TMP"; then
+    error "Failed to remove directory \"$TMP\" !"
+    return 50
+  fi
+
+  local setup="$STORAGE/setup.img"
+
+  if ! rm -f -- "$setup" "${setup}.tmp"; then
+    error "Failed to remove setup image \"$setup\" !"
+    return 50
+  fi
+
+  return 0
+}
+
+cleanupSource() {
+
+  local previousBase="$1"
+
+  [ -n "$previousBase" ] || return 0
+  [[ "${previousBase,,}" == "windows."* ]] || return 0
+
+  hasCompletedInstall || return 0
+
+  # Older releases may have left a rebuilt custom ISO at its synthetic source
+  # identity. A completed installation no longer needs that installation media.
+  if ! rm -f -- "$STORAGE/$previousBase"; then
+    error "Failed to remove obsolete ISO file \"$STORAGE/$previousBase\" !"
+    return 50
+  fi
+
+  return 0
+}
+
+cleanupStorage() {
+
+  local boot="$1"
+
+  # Keep existing media at its persistent path until all storage cleanup has
+  # completed successfully, so a later failure cannot strand it under $TMP.
+  if isCustomImage || ! hasImage "$boot"; then
+    if ! rm -f -- "$boot"; then
+      error "Failed to remove obsolete ISO file \"$boot\" !"
+      return 50
     fi
   fi
 
-  file=$(find / -maxdepth 1 -type f -iname "$fname" -print -quit)
-  [ ! -s "$file" ] && file=$(find "$STORAGE" -maxdepth 1 -type f -iname "$fname" -print -quit)
-
-  if [ ! -s "$file" ] && [[ "${VERSION,,}" != "http"* ]]; then
-    base=$(basename "$VERSION")
-    file="$STORAGE/$base"
+  if ! find "$STORAGE" -maxdepth 1 -type f -iname 'data.*' -not -iname '*.iso' -delete; then
+    error "Failed to remove obsolete disk files from \"$STORAGE\" !"
+    return 50
   fi
 
-  if [ ! -f "$file" ] || [ ! -s "$file" ]; then
+  if ! find "$STORAGE" -maxdepth 1 -type f -iname 'windows.*' -not -iname '*.iso' -delete; then
+    error "Failed to remove obsolete Windows files from \"$STORAGE\" !"
+    return 50
+  fi
+
+  if ! find "$STORAGE" -maxdepth 1 -type f \( -iname '*.rom' -or -iname '*.vars' \) -delete; then
+    error "Failed to remove obsolete firmware files from \"$STORAGE\" !"
+    return 50
+  fi
+
+  return 0
+}
+
+cleanupInstall() {
+
+  local iso="$1"
+  local previousBase="$2"
+
+  if [ -n "$previousBase" ] && [[ "${STORAGE,,}/${previousBase,,}" != "${iso,,}" ]]; then
+
+    # A changed source invalidates an unfinished installation. Back up an
+    # existing installation, but discard stale media when no disk exists yet.
+    if ! hasInstalledDisk; then
+
+      if ! rm -f -- "$STORAGE/$previousBase"; then
+        error "Failed to remove ISO file \"$STORAGE/$previousBase\" !"
+        return 50
+      fi
+
+      return 0
+
+    fi
+
+    local method
+
+    if [[ "${iso,,}" == "${STORAGE,,}/windows."* ]]; then
+      method="your custom .iso file was changed"
+    elif [[ "${previousBase,,}" != "windows."* ]]; then
+      method="the VERSION variable was changed"
+    else
+      method="your custom .iso file was removed"
+
+      if hasCompletedInstall; then
+        info "Detected that $method, will be ignored."
+        return 0
+      fi
+    fi
+
+    if ! hasCompletedInstall && ! disabled "${SHUTDOWN:-}"; then
+      discardPrevious "$STORAGE/$previousBase" || return 50
+      return 0
+    fi
+
+    info "Detected that $method, a backup of your previous installation will be saved..."
+
+    if ! backupPrevious "$STORAGE/$previousBase"; then
+      warn "the backup was incomplete, continuing with installation..."
+    fi
+
     return 0
   fi
 
-  local size
-  size="$(stat -c%s "$file")"
+  if [ -z "$previousBase" ] && hasInstalledDisk; then
 
-  if [ -z "$size" ] || [[ "$size" == "0" ]]; then
-    return 0
+    if ! hasCompletedInstall && ! disabled "${SHUTDOWN:-}"; then
+      discardPrevious "" || return 50
+    else
+      if ! backupPrevious ""; then
+        warn "the backup was incomplete, continuing with installation..."
+      fi
+    fi
+
   fi
 
-  ISO="$file"
-  CUSTOM="$file"
-  BOOT="$STORAGE/windows.$size.iso"
+  return 0
+}
+
+discardPrevious() {
+
+  local iso="$1"
+
+  if [ -n "$iso" ] && [ -f "$iso" ]; then
+    if ! rm -f -- "$iso"; then
+      error "Failed to remove ISO file \"$iso\" !"
+      return 1
+    fi
+  fi
+
+  if ! find "$STORAGE" -maxdepth 1 -type f \
+    \( -iname 'data.*' -or -iname 'windows.*' -or -iname '*.rom' -or -iname '*.vars' \) \
+    -not -iname '*.iso' -delete; then
+    error "Failed to remove unfinished installation files from \"$STORAGE\" !"
+    return 1
+  fi
+
+  return 0
+}
+
+backupPrevious () {
+
+  local iso="$1"
+
+  local count=1
+  local name="unknown"
+  local root="$STORAGE/backups"
+  local failed="" file previous
+
+  previous=$(readState "base") || return 1
+  [ -n "$previous" ] && name="${previous%.*}"
+
+  if ! makeDir "$root"; then
+    error "Failed to create directory \"$root\" !"
+    return 1
+  fi
+
+  local folder="$name"
+  local dir="$root/$folder"
+
+  while [ -d "$dir" ]; do
+    (( count++ ))
+    folder="${name}.${count}"
+    dir="$root/$folder"
+  done
+
+  if ! makeDir "$dir"; then
+    error "Failed to create directory \"$dir\" !"
+    return 1
+  fi
+
+  if [ -f "$iso" ]; then
+    if ! mv -f -- "$iso" "$dir/"; then
+      error "Failed to move \"$iso\" to \"$dir\"."
+      failed="Y"
+    fi
+  fi
+
+  while IFS= read -r -d '' file; do
+    if ! mv -n -- "$file" "$dir/"; then
+      error "Failed to move \"$file\" to \"$dir\"."
+      failed="Y"
+    fi
+  done < <(
+    find "$STORAGE" -maxdepth 1 -type f \
+      \( -iname 'data.*' -or -iname 'windows.*' -or -iname '*.rom' -or -iname '*.vars' \) \
+      -not -iname '*.iso' -print0
+  )
+
+  # Wait for the process-substitution find command so enumeration failures are
+  # detected rather than being mistaken for a successful backup.
+  local find_pid=$!
+
+  if ! wait "$find_pid"; then
+    error "Failed to enumerate files in \"$STORAGE\"."
+    failed="Y"
+  fi
+
+  rmdir "$dir" 2>/dev/null || :
+  rmdir "$root" 2>/dev/null || :
+
+  [ -n "$failed" ] && return 1
 
   return 0
 }
@@ -472,429 +904,306 @@ detectCustom() {
   CUSTOM=""
 
   findFile "custom.iso" || return 1
-  [ -n "$CUSTOM" ] && return 0
+
+  if isCustomImage; then
+    DETECTED=""
+    return 0
+  fi
 
   findFile "boot.iso" || return 1
-  [ -n "$CUSTOM" ] && return 0
+
+  if isCustomImage; then
+    DETECTED=""
+    return 0
+  fi
+
+  return 0
+}
+
+findFile() {
+
+  local fname="$1"
+  local dir file base
+
+  dir=$(find / -maxdepth 1 -type d -iname "$fname" -print -quit) || return 1
+
+  if [ ! -d "$dir" ]; then
+    dir=$(find "$STORAGE" -maxdepth 1 -type d -iname "$fname" -print -quit) || return 1
+  fi
+
+  if [ -d "$dir" ]; then
+    if ! hasSystemImage && { ! hasDisk || ! hasBootMarker; }; then
+      error "The bind $dir maps to a file that does not exist!" && return 1
+    fi
+  fi
+
+  file=$(find / -maxdepth 1 -type f -iname "$fname" -print -quit) || return 1
+
+  if [ ! -s "$file" ]; then
+    file=$(find "$STORAGE" -maxdepth 1 -type f -iname "$fname" -print -quit) || return 1
+  fi
+
+  if [ ! -s "$file" ] && ! isURL "$VERSION"; then
+    base=$(basename "$VERSION")
+    file="$STORAGE/$base"
+  fi
+
+  if ! hasImage "$file"; then
+    return 0
+  fi
+
+  local size
+  size=$(stat -c%s "$file") || return 1
+
+  if [ -z "$size" ] || [[ "$size" == "0" ]]; then
+    return 0
+  fi
+
+  ISO="$file"
+  CUSTOM="$file"
+
+  # Encode the custom ISO size in a synthetic source identity so replacing a
+  # bind-mounted ISO is detected as a different installation source.
+  BOOT="$STORAGE/windows.$size.iso"
+
+  return 0
+}
+
+isCustomImage() {
+
+  [ -n "${CUSTOM:-}" ]
+}
+
+isURL() {
+
+  local value="$1"
+
+  [[ "${value,,}" == "http"* ]]
+}
+
+isPlatform() {
+
+  local platform="$1"
+
+  [[ "${PLATFORM,,}" == "${platform,,}" ]]
+}
+
+isLegacyBoot() {
+
+  [[ "${BOOT_MODE,,}" == "windows_legacy" ]]
+}
+
+hasMarker() {
+
+  [ -f "$(stateFile "$1")" ]
+}
+
+hasBootMarker() {
+
+  [ -f "$(stateFile "boot")" ]
+}
+
+createMarker() {
+
+  local marker
+  marker="$(stateFile "$1")"
+
+  if ! touch "$marker"; then
+    warn "failed to create marker \"$marker\" !"
+    return 1
+  fi
+
+  if ! setOwner "$marker"; then
+    rm -f "$marker"
+    warn "failed to set the owner for \"$marker\" !"
+    return 1
+  fi
 
   return 0
 }
 
 hasImage() {
 
-  local file="$1"
-
-  [ -f "$file" ] && [ -s "$file" ]
-}
-
-removeIso() {
-
   local iso="$1"
 
-  rm -f -- "$iso" 2>/dev/null || :
+  [ -f "$iso" ] && [ -s "$iso" ]
+}
 
+getSystemImage() {
+
+  local image
+
+  image=$(readState "system") || return 1
+
+  if [ -n "$image" ]; then
+    # Older development builds stored only the basename in windows.system.
+    [[ "$image" == /* ]] || image="$STORAGE/$image"
+    hasImage "$image" || return 1
+
+    echo "$image"
+    return 0
+  fi
+
+  image="$(stateFile "img")"
+  hasImage "$image" || return 1
+
+  echo "$image"
   return 0
+}
+
+hasSystemImage() {
+
+  getSystemImage >/dev/null
+}
+
+hasInstalledDisk() {
+
+  hasData || hasSystemImage
+}
+
+hasCompletedInstall() {
+
+  hasSystemImage && return 0
+  hasData && hasBootMarker
 }
 
 needsExtraction() {
 
-  local id="$1"
-  local iso="$2"
-
-  bootDirect "$id" && return 1
-
-  skipVersion "$id" ||
-    [[ "${iso,,}" == *".esd" ]] ||
-    enabled "${UNPACK:-}"
-}
-
-checkFreeSpace() {
-
-  local dir="$1"
-  local size="$2"
-  local size_gb space space_gb
-
-  size_gb=$(formatBytes "$size")
-  space=$(df --output=avail -B 1 "$dir" | tail -n 1)
-  space_gb=$(formatBytes "$space")
-
-  if (( size > space )); then
-    error "Not enough free space in $STORAGE, have $space_gb available but need at least $size_gb."
-    return 1
-  fi
-
-  return 0
-}
-
-getEsdField() {
-
-  local list="$1"
-  local index="$2"
-
-  sed -n "${index}p" <<< "$list" | tr -cd '0-9'
-
-  return 0
-}
-
-extractESD() {
-
   local iso="$1"
-  local dir="$2"
-  local version="$3"
-  local desc="$4"
 
-  local info count totals links
-  local bootTotal bootLinks
-  local wimTotal wimLinks
-  local installSize size
-  local edition imgEdition
+  enabled "${UNPACK:-}" || [[ "${iso,,}" == *.esd ]]
+}
 
-  local minSize=100000000
-  local freeSpace=9606127360
-  local bootPad=60000000
-  local installPad=3000000
+needsPreparation() {
 
-  local msg="Extracting $desc bootdisk"
-  info "$msg..." && html "$msg..."
+  local id="$1"
 
-  if ! size=$(stat -c%s -- "$iso"); then
-    error "Failed to determine size of ISO file \"$iso\" !"
-    return 1
-  fi
+  supportsSIF "$id" && return 0
 
-  if (( size < minSize )); then
-    error "The downloaded ISO file is too small!"
-    return 1
-  fi
+  case "${id,,}" in
+    "win9"* )
+      supportsUnattended "$id" && return 0 ;;
+  esac
 
-  if ! rm -rf -- "$dir"; then
-    error "Failed to remove directory \"$dir\" !"
-    return 1
-  fi
-
-  if ! makeDir "$dir"; then
-    error "Failed to create directory \"$dir\" !"
-    return 1
-  fi
-
-  checkFreeSpace "$dir" "$freeSpace" || return 1
-
-  info=$(wimlib-imagex info "$iso") || {
-    error "Cannot read ESD file information!"
-    return 1
-  }
-
-  count=$(awk '/Image Count:/ {print $3}' <<< "$info")
-  if [[ ! "$count" =~ ^[0-9]+$ ]]; then
-    error "Cannot read the image count in ESD file!"
-    return 1
-  fi
-
-  if (( count < 3 )); then
-    error "Invalid ESD file: expected at least 3 images, found $count."
-    return 1
-  fi
-
-  totals=$(grep "Total Bytes:" <<< "$info" || true)
-  links=$(grep "Hard Link Bytes:" <<< "$info" || true)
-
-  bootTotal=$(getEsdField "$totals" 1)
-  bootLinks=$(getEsdField "$links" 1)
-
-  if [[ ! "$bootTotal" =~ ^[0-9]+$ ]] || [[ ! "$bootLinks" =~ ^[0-9]+$ ]]; then
-    error "Cannot read bootdisk size from ESD file!"
-    return 1
-  fi
-
-  local bootSize=$(( bootTotal - bootLinks ))
-
-  wimTotal=$(getEsdField "$totals" 3)
-  wimLinks=$(getEsdField "$links" 3)
-
-  if [[ ! "$wimTotal" =~ ^[0-9]+$ ]] || [[ ! "$wimLinks" =~ ^[0-9]+$ ]]; then
-    error "Cannot read boot.wim size from ESD file!"
-    return 1
-  fi
-
-  local wimSize=$(( wimTotal - wimLinks + bootPad ))
-
-  /run/progress.sh "$dir" "$bootSize" "$msg ([P])..." &
-
-  local index="1"
-  wimlib-imagex apply "$iso" "$index" "$dir" --quiet 2>/dev/null || {
-    local ret=$?
-    fKill "progress.sh"
-    error "Extracting $desc bootdisk failed ($ret)"
-    return 1
-  }
-
-  fKill "progress.sh"
-
-  local bootWim="$dir/sources/boot.wim"
-  local installWim="$dir/sources/install.wim"
-
-  msg="Extracting $desc environment"
-  info "$msg..." && html "$msg..."
-
-  index="2"
-  /run/progress.sh "$bootWim" "$wimSize" "$msg ([P])..." &
-
-  wimlib-imagex export "$iso" "$index" "$bootWim" --compress=none --quiet || {
-    local ret=$?
-    fKill "progress.sh"
-    error "Adding WinPE failed ($ret)"
-    return 1
-  }
-
-  fKill "progress.sh"
-
-  msg="Extracting $desc setup"
-  info "$msg..."
-
-  index="3"
-  /run/progress.sh "$bootWim" "$wimSize" "$msg ([P])..." &
-
-  wimlib-imagex export "$iso" "$index" "$bootWim" --compress=none --boot --quiet || {
-    local ret=$?
-    fKill "progress.sh"
-    error "Adding Windows Setup failed ($ret)"
-    return 1
-  }
-
-  fKill "progress.sh"
-
-  if [[ "${PLATFORM,,}" == "x64" ]]; then
-    LABEL="CCCOMA_X64FRE_EN-US_DV9"
-  else
-    LABEL="CPBA_A64FRE_EN-US_DV9"
-  fi
-
-  msg="Extracting $desc image"
-  info "$msg..." && html "$msg..."
-
-  edition=$(getCatalog "$version" "name")
-  if [ -z "$edition" ]; then
-    error "Invalid VERSION specified, value \"$version\" is not recognized!"
-    return 1
-  fi
-
-  for (( index=4; index<=count; index++ )); do
-
-    imgEdition=$(wimlib-imagex info "$iso" "$index" | grep '^Description:' | sed 's/Description:[ \t]*//')
-    [[ "${imgEdition,,}" != "${edition,,}" ]] && continue
-
-    installSize=$(stat -c%s "$iso")
-    installSize=$(( installSize + installPad ))
-
-    /run/progress.sh "$installWim" "$installSize" "$msg ([P])..." &
-
-    wimlib-imagex export "$iso" "$index" "$installWim" --quiet || {
-      local ret=$?
-      fKill "progress.sh"
-      error "Addition of $index to the $desc image failed ($ret)"
-      return 1
-    }
-
-    fKill "progress.sh"
-    return 0
-
-  done
-
-  fKill "progress.sh"
-  error "Failed to find product '$edition' in install.wim!"
   return 1
 }
 
-extractImage() {
+useOriginalImage() {
 
   local iso="$1"
-  local dir="$2"
-  local version="$3"
-  local desc="local ISO"
-  local file size
 
-  if [ -z "$CUSTOM" ]; then
-    desc="downloaded ISO"
-    if [[ "$version" != "http"* ]]; then
-      desc=$(printVariant "$version" "$desc")
-    fi
-  fi
-
-  if [[ "${iso,,}" == *".esd" ]]; then
-    extractESD "$iso" "$dir" "$version" "$desc" && return 0
-    return 1
-  fi
-
-  local msg="Extracting $desc image"
-  info "$msg..." && html "$msg..."
-
-  if ! rm -rf -- "$dir"; then
-    error "Failed to remove directory \"$dir\" !"
-    return 1
-  fi
-
-  if ! makeDir "$dir"; then
-    error "Failed to create directory \"$dir\" !"
-    return 1
-  fi
-
-  size=$(stat -c%s "$iso")
-
-  if (( size < 10000000 )); then
-    error "Invalid ISO file: Size is smaller than 10 MB" && return 1
-  fi
-
-  checkFreeSpace "$dir" "$size" || return 1
-
-  if ! rm -rf -- "$dir"; then
-    error "Failed to remove directory \"$dir\" !"
-    return 1
-  fi
-
-  /run/progress.sh "$dir" "$size" "$msg ([P])..." &
-
-  if ! 7z x "$iso" -o"$dir" > /dev/null; then
-    fKill "progress.sh"
-    error "Failed to extract ISO file: $iso" && return 1
-  fi
-
-  fKill "progress.sh"
-
-  if ! enabled "${UNPACK:-}"; then
-
-    LABEL=$(isoinfo -d -i "$iso" | sed -n 's/Volume id: //p') || LABEL=""
-
-  else
-
-    file=$(find "$dir" -maxdepth 1 -type f -iname "*.iso" -print -quit)
-
-    if [ -z "$file" ]; then
-      error "Failed to find any .iso file in archive!"
+  if isCustomImage; then
+    BOOT="$iso"
+  elif [[ "$iso" != "$BOOT" ]]; then
+    if ! mv -f -- "$iso" "$BOOT"; then
+      error "Failed to move ISO file: $iso"
       return 1
     fi
+  fi
 
-    if ! 7z x "$file" -o"$dir" > /dev/null; then
-      error "Failed to extract archive!"
-      return 1
-    fi
-
-    LABEL=$(isoinfo -d -i "$file" | sed -n 's/Volume id: //p') || LABEL=""
-
-    if ! mv -f -- "$file" "$iso"; then
-      error "Failed to preserve extracted ISO file: $file"
-      return 1
-    fi
-
-    UNPACK=""
-
+  # Keep SYSTEM pointing at the same image when preserving it changes its path.
+  if [[ "${SYSTEM:-}" == "$iso" ]]; then
+    SYSTEM="$BOOT"
   fi
 
   return 0
 }
 
-setMachine() {
+removeImage() {
 
-  local id="$1"
-  local iso="$2"
-  local dir="$3"
-  local desc="$4"
+  local iso="$1"
 
-  ETFS="boot/etfsboot.com"
+  isCustomImage && return 0
 
-  local version=""
-  case "${id,,}" in
-    "win2k"* )   version="2k" ;;
-    "winxp"* )   version="xp" ;;
-    "win2003"* ) version="2k3" ;;
-  esac
-
-  if [ -n "$version" ]; then
-
-    if ! legacyInstall "$iso" "$dir" "$desc" "$version"; then
-      error "Failed to prepare $desc ISO!"
-      return 1
-    fi
-
+  if ! rm -f -- "$iso" 2>/dev/null; then
+    warn "failed to remove image \"$iso\"!"
+    return 1
   fi
 
-  if isLegacy "$id"; then
+  return 0
+}
 
-    writeState "mode" "windows_legacy" || return 1
+normalizeDetected() {
 
-    case "${id,,}" in 
-      "win9"* | "win2k"* | "reactos" )
-        writeState "vga" "cirrus" || return 1 ;;
-      * )
-        writeState "vga" "std" || return 1 ;;
-    esac
-
+  # Known catalog versions already provide the required image metadata.
+  if [ -z "$DETECTED" ] && ! isCustomImage && ! isURL "$VERSION"; then
+    DETECTED="$VERSION"
   fi
 
-  restoreBootMode || return 1
+  DETECTED="${DETECTED/-enterprise-iot/-iot}"
+  DETECTED="${DETECTED/-enterprise-ltsc/-ltsc}"
 
-  case "${id,,}" in
+  return 0
+}
 
-    "win9"* )
+setImage() {
 
-      writeState "usb" "N" || return 1
-      writeState "net" "pcnet" || return 1
-      writeState "type" "auto" || return 1
-      writeState "old" "pc-i440fx-2.4" || return 1 ;;
+  local rc=0
 
-    "win2k"* )
+  supportsXML "${DETECTED,,}" || return 0
 
-      writeState "old" "pc" || return 1
-      writeState "type" "auto" || return 1
-      writeState "net" "rtl8139" || return 1
-      writeState "usb" "pci-ohci" || return 1 ;;
+  setXML "" || rc=$?
 
-    "winxpx"* | "win2003"* )
+  if (( rc == 0 )); then
+    return 0
+  fi
 
-      writeState "type" "blk" || return 1
-      writeState "net" "rtl8139" || return 1
-      writeState "sound" "usb-audio" || return 1 ;;
+  enabled "$MANUAL" && return 0
 
-    "reactos" )
+  # Only a genuinely missing answer file may fall back to manual setup.
+  (( rc == 1 )) || return "$rc"
 
-      [ -z "${REMOVE:-}" ] && REMOVE="N"
+  MANUAL="Y"
 
-      writeState "old" "pc" || return 1
-      writeState "type" "auto" || return 1
-      writeState "net" "rtl8139" || return 1
-      writeState "usb" "pci-ohci" || return 1 ;;
+  local desc
+  desc=$(printEdition "$DETECTED" "this version") || return 1
 
-  esac
+  warn "the answer file for $desc was not found ($DETECTED.xml), $FB."
+  return 0
+}
 
-  restoreMachine || return 1
+detectImage() {
 
-  case "${id,,}" in
+  local dir="$1"
+  local desc rc
 
-    "win9"* | "win2k"* | *"x86"* | "reactos" )
+  info "Detecting version from ISO image..."
 
-      # Legacy 32-bit Windows may enter an incompatible PAE/DEP path when the
-      # NX flag is exposed, causing installation failures or repeated resets.
+  # Marker-based legacy detection must run before looking for a WIM.
+  if detectLegacy "$dir"; then
 
-      writeState "flag" "nx=off" || return 1 ;;
+    desc=$(printEdition "$DETECTED" "$DETECTED" "Y") || return 2
 
-  esac
+    info "Detected: $desc"
+    return 0
 
-  case "${id,,}" in
+  else
+    rc=$?
+    (( rc == 1 )) || return "$rc"
+  fi
 
-    "win9"* | "win2k"* | "winxp"* | "win2003"* | \
-    "winvistax86"* | "win7x86"* | "reactos" )
+  if detectReactOS "$dir"; then
 
-      if isQ35 "$MACHINE"; then
+    desc=$(printEdition "$DETECTED" "$DETECTED" "Y") || return 2
 
-        # pc-q35-2.11 began advertising a synthetic 64-bit PCI MMIO aperture.
-        # Older Windows ACPI implementations may reject that resource layout,
-        # so retain the pre-2.11 behavior for these guests to prevent a
-        # blue screen on XP and others if the 64 bit PCI hole size is >2G.
+    info "Detected: $desc"
+    return 0
 
-        writeState "args" "-global q35-pcihost.x-pci-hole64-fix=false" || return 1
+  else
+    rc=$?
+    (( rc == 1 )) || return "$rc"
+  fi
 
-      fi ;;
+  local wim
+  wim=$(findImage "$dir") || return $?
 
-  esac
+  local image_info
+  image_info=$(readImageInfo "$wim") || return $?
+
+  detectImageInfo "$image_info" || {
+    error "Failed to process the Windows image metadata!"
+    return 2
+  }
 
   return 0
 }
@@ -903,18 +1212,24 @@ prepareImage() {
 
   local iso="$1"
   local dir="$2"
-  local desc missing
 
+  local desc missing
   desc=$(printVariant "$DETECTED" "$DETECTED")
 
-  if [[ "${BOOT_MODE,,}" == "windows_legacy" &&
-    "${DETECTED,,}" != "win9"* ]]; then
+  # Use the standard Windows BIOS boot image unless legacy preparation
+  # already selected a media-specific El Torito image.
+  ETFS="${ETFS:-boot/etfsboot.com}"
+
+  # Legacy rebuilt media must retain the source ISO's El Torito boot-load size.
+  if isLegacyBoot; then
+
     getBootLoadSize "$iso" "$dir" "$desc" || return 1
+
   fi
 
-  skipVersion "$DETECTED" && return 0
+  supportsXML "$DETECTED" || return 0
 
-  if [[ "${BOOT_MODE,,}" == "windows_legacy" ]]; then
+  if isLegacyBoot; then
 
     extractBootImage "$iso" "$dir" "$desc" && return 0
 
@@ -924,6 +1239,7 @@ prepareImage() {
 
   EFISYS="efi/microsoft/boot/efisys_noprompt.bin"
 
+  # A modern rebuilt ISO requires both its BIOS and no-prompt UEFI boot images.
   [ -f "$dir/$ETFS" ] && [ -s "$dir/$ETFS" ] &&
     [ -f "$dir/$EFISYS" ] && [ -s "$dir/$EFISYS" ] && return 0
 
@@ -936,14 +1252,39 @@ prepareImage() {
   return 1
 }
 
-getOemFolder() {
+createOverlay() {
 
-  local folder="/oem"
+  local asset="$1"
+  local language="$2"
+  local stage="$3"
 
-  [ ! -d "$folder" ] && folder="/OEM"
-  [ ! -d "$folder" ] && folder="$STORAGE/oem"
-  [ ! -d "$folder" ] && folder="$STORAGE/OEM"
-  [ -d "$folder" ] && echo "$folder"
+  local msg="Creating overlay image..."
+  info "$msg" && html "$msg"
+
+  if ! rm -rf -- "$stage"; then
+    error "Failed to remove previous image files!"
+    return 1
+  fi
+
+  if ! mkdir -p "$stage"; then
+    error "Failed to create image staging directory!"
+    return 1
+  fi
+
+  if ! addDrivers "$stage" "$DETECTED"; then
+    error "Failed to include Windows drivers!"
+    return 1
+  fi
+
+  if ! addFolder "$stage" "overlay"; then
+    error "Failed to include OEM folder!"
+    return 1
+  fi
+
+  addAnswerFile "$asset" "$language" "$stage" || {
+    error "Failed to include the Windows answer file!"
+    return 1
+  }
 
   return 0
 }
@@ -951,30 +1292,35 @@ getOemFolder() {
 addFolder() {
 
   local src="$1"
-  local target="${2:-image}"
-  local log="${3:-Y}"
-  local mode="${4:-copy}"
-  local folder file="" source=""
+  local mode="${2:-copy}"
+  
+  local file="" source="" folder
   local dest="$src/\$OEM\$/\$1/OEM"
   local install="$src/.overlay-install.bat"
+
+  if [ "$mode" = "win9x" ]; then
+    dest="$src/OEM"
+  fi
 
   folder=$(getOemFolder) || return 1
 
   [ -z "$folder" ] && [ -z "$COMMAND" ] && return 0
 
-  if enabled "$log"; then
-    local msg="Adding OEM files to $target..."
-    info "$msg" && html "$msg"
-  fi
+  local msg="Adding OEM files to image..."
+  info "$msg" && html "$msg"
 
+  # Setup-image mode cannot modify the original ISO, so create a temporary
+  # writable copy of install.bat for the overlay image.
   if [ "$mode" = "overlay" ]; then
 
     rm -f -- "$install" || return 1
 
     if [ -n "$folder" ]; then
+
       source=$(find -L "$folder" -maxdepth 1 -type f -iname install.bat -print -quit) || return 1
 
       if [ -n "$source" ]; then
+
         if ! cp -L -- "$source" "$install"; then
           error "Failed to create a writable copy of $source!"
           return 1
@@ -982,6 +1328,7 @@ addFolder() {
 
         file="$install"
       fi
+
     fi
 
   else
@@ -1031,103 +1378,89 @@ addFolder() {
   return 0
 }
 
-addDriver() {
+getOemFolder() {
 
-  local id="$1"
-  local path="$2"
-  local target="$3"
-  local driver="$4"
-  local folder="" desc
+  local folder="/oem"
 
-  if [ -z "$id" ]; then
-    warn "no Windows version specified for \"$driver\" driver!" && return 0
-  fi
-
-  case "${id,,}" in
-    "win7x86"* ) folder="w7/x86" ;;
-    "win7x64"* ) folder="w7/amd64" ;;
-    "win81x64"* ) folder="w8.1/amd64" ;;
-    "win10x64"* ) folder="w10/amd64" ;;
-    "win11x64"* ) folder="w11/amd64" ;;
-    "win2025"* ) folder="2k25/amd64" ;;
-    "win2022"* ) folder="2k22/amd64" ;;
-    "win2019"* ) folder="2k19/amd64" ;;
-    "win2016"* ) folder="2k16/amd64" ;;
-    "win2012"* ) folder="2k12R2/amd64" ;;
-    "win2008"* ) folder="2k8R2/amd64" ;;
-    "win10arm64"* ) folder="w10/ARM64" ;;
-    "win11arm64"* ) folder="w11/ARM64" ;;
-    "winvistax86"* ) folder="2k8/x86" ;;
-    "winvistax64"* ) folder="2k8/amd64" ;;
-  esac
-
-  if [ -z "$folder" ]; then
-    desc=$(printVersion "$id" "$id")
-    if [[ "${id,,}" != *"x86"* ]]; then
-      warn "no \"$driver\" driver available for \"$desc\" !" && return 0
-    else
-      warn "no \"$driver\" driver available for the 32-bit version of \"$desc\" !" && return 0
-    fi
-  fi
-
-  [ ! -d "$path/$driver/$folder" ] && return 0
-
-  case "${id,,}" in
-    "winvista"* )
-      [[ "${driver,,}" == "viorng" ]] && return 0
-      ;;
-  esac
-
-  local dest="$path/$target/$driver"
-  mkdir -p "$dest" || return 1
-  cp -Lr "$path/$driver/$folder/." "$dest" || return 1
+  [ ! -d "$folder" ] && folder="/OEM"
+  [ ! -d "$folder" ] && folder="$STORAGE/oem"
+  [ ! -d "$folder" ] && folder="$STORAGE/OEM"
+  [ -d "$folder" ] && echo "$folder"
 
   return 0
 }
 
 addDrivers() {
 
-  local src="$1"
-  local tmp="$2"
-  local version="$3"
-  local file="${4:-}"
-  local index="${5:-}"
-  local log="${6:-Y}"
-  local drivers="$tmp/drivers"
+  local stage="$1"
+  local version="$2"
 
-  rm -rf "$drivers"
-  mkdir -p "$drivers"
+  local drivers="$stage/drivers"
+  local msg="Windows version and architecture are unknown; cannot select drivers!"
 
-  if enabled "$log"; then
-    local msg="Adding drivers to image..."
-    info "$msg" && html "$msg"
-  fi
+  rm -rf "$drivers" || return 1
+  mkdir -p "$drivers" || return 1
+
+  info "Adding drivers to image..."
 
   if [ -z "$version" ]; then
-    version="win11x64"
-    warn "Windows version unknown, falling back to Windows 11 drivers..."
+
+    if [ -z "${IMAGE_PLATFORM:-}" ]; then
+      error "$msg" && return 1
+    fi
+
+    case "${IMAGE_PLATFORM,,}" in
+      "x86" )   version="win7x86" ;;
+      "x64" )   version="win11x64" ;;
+      "arm64" ) version="win11arm64" ;;
+      * )       error "$msg" && return 1 ;;
+    esac
+
+    local desc
+    desc=$(printVersion "$version" "") || return 1
+
+    warn "Windows version unknown, falling back to $desc drivers..."
   fi
 
-  if ! bsdtar -xf /var/drivers.txz -C "$drivers"; then
+  if ! bsdtar -xf /var/drivers.txz -C "$drivers" \
+    --exclude='win9x' --exclude='sata' --exclude='qbochs' \
+    --exclude='vmsvga'; then
     error "Failed to extract drivers from archive!" && return 1
   fi
 
   local target="\$WinPEDriver\$"
   local dest="$drivers/$target"
+
   mkdir -p "$dest" || return 1
 
-  if [ -n "$file" ]; then
+  selectDrivers "$version" "$drivers" "$target" || return 1
 
-    if [ -z "$index" ]; then
-      error "No boot image index specified!"
-      return 1
-    fi
+  local dst="$stage/\$OEM\$/\$\$/Drivers"
+  mkdir -p "$dst" || return 1
+  cp -Lr "$dest/." "$dst" || return 1
 
-    wimlib-imagex update "$file" "$index" --command "delete --force --recursive /$target" >/dev/null || true
-
+  # Install the VirtIO display driver explicitly from SetupComplete.cmd so it
+  # cannot disrupt Windows Setup by loading through the WinPE driver path.
+  if ! isLegacy "$version"; then
+    rm -rf "$dest/viogpudo" || return 1
   fi
 
-  local driver
+  local winpe="$stage/$target"
+  rm -rf "$winpe" || return 1
+  mkdir -p "$winpe" || return 1
+  cp -Lr "$dest/." "$winpe" || return 1
+
+  rm -rf "$drivers" || return 1
+
+  return 0
+}
+
+selectDrivers() {
+
+  local version="$1"
+  local drivers="$2"
+  local target="$3"
+
   local driver_list=(
     qxl
     viofs
@@ -1147,231 +1480,251 @@ addDrivers() {
     qemupciserial
   )
 
+  local driver
+
   for driver in "${driver_list[@]}"; do
     addDriver "$version" "$drivers" "$target" "$driver" || return 1
   done
 
-  local dst="$src/\$OEM\$/\$\$/Drivers"
-  mkdir -p "$dst" || return 1
-  cp -Lr "$dest/." "$dst" || return 1
-
-  # Install the VirtIO display driver explicitly from SetupComplete.cmd so it
-  # cannot disrupt Windows Setup by loading through the WinPE driver path.
-  if ! isLegacy "$version"; then
-    rm -rf "$dest/viogpudo"
-  fi
-
-  if [ -n "$file" ]; then
-
-    if ! wimlib-imagex update "$file" "$index" --command "add $dest /$target" >/dev/null; then
-      return 1
-    fi
-
-  else
-
-    local winpe="$src/$target"
-    rm -rf "$winpe" || return 1
-    mkdir -p "$winpe" || return 1
-    cp -Lr "$dest/." "$winpe" || return 1
-
-  fi
-
-  rm -rf "$drivers"
   return 0
 }
 
-stageSetup() {
+addDriver() {
 
-  local asset="$1"
-  local language="$2"
-  local stage="$3"
+  local id="$1"
+  local path="$2"
+  local target="$3"
+  local driver="$4"
 
-  skipVersion "${DETECTED,,}" && return 0
+  local folder desc
 
-  local msg="Creating overlay image..."
-  info "$msg" && html "$msg"
-
-  if ! rm -rf -- "$stage"; then
-    error "Failed to remove previous image files!"
+  if [ -z "$id" ]; then
+    warn "no Windows version specified for \"$driver\" driver!"
     return 1
   fi
 
-  if ! mkdir -p "$stage"; then
-    error "Failed to create image staging directory!"
-    return 1
+  if ! folder=$(getDriverFolder "$id"); then
+    folder=""
   fi
 
-  if ! addDrivers "$stage" "$stage" "$DETECTED"; then
-    error "Failed to stage Windows drivers!"
-    return 1
-  fi
+  if [ -z "$folder" ]; then
 
-  if ! addFolder "$stage" "image" "Y" "overlay"; then
-    error "Failed to stage OEM folder!"
-    return 1
-  fi
+    desc=$(printVersion "$id" "$id")
 
-  stageAnswer "$asset" "$language" "$stage" || return 1
-
-  return 0
-}
-
-updateImage() {
-
-  local dir="$1"
-  local asset="$2"
-  local language="$3"
-  local tmp="/tmp/install"
-  local xml="autounattend.xml"
-  local bak="${xml//.xml/.org}"
-  local dat="${xml//.xml/.dat}"
-  local desc path src wim name info
-  local script=""
-
-  skipVersion "${DETECTED,,}" && return 0
-
-  if [ ! -s "$asset" ] || [ ! -f "$asset" ]; then
-    asset=""
-    if ! enabled "$MANUAL"; then
-      MANUAL="Y"
-      warn "no answer file provided, $FB."
-    fi
-  fi
-
-  rm -rf "$tmp" || return 1
-  mkdir -p "$tmp" || return 1
-
-  src=$(find "$dir" -maxdepth 1 -type d -iname sources -print -quit) || return 1
-
-  if [ ! -d "$src" ]; then
-    error "failed to locate 'sources' folder in ISO image, $FB"
-    return 1
-  fi
-
-  wim=$(find "$src" -maxdepth 1 -type f \( -iname boot.wim -or -iname boot.esd \) -print -quit) || return 1
-
-  if [ ! -f "$wim" ]; then
-    error "failed to locate 'boot.wim' or 'boot.esd' in ISO image, $FB"
-    return 1
-  fi
-
-  local idx="1"
-
-  if ! info=$(wimlib-imagex info -xml "$wim" | iconv -f UTF-16LE -t UTF-8); then
-    warn "failed to read boot image information, $FB"
-    MANUAL="Y"
-    info=""
-  fi
-
-  if [[ "${info^^}" == *"<IMAGE INDEX=\"2\">"* ]]; then
-    idx="2"
-  fi
-
-  if ! addDrivers "$src" "$tmp" "$DETECTED" "$wim" "$idx"; then
-    error "Failed to add drivers to image!"
-  fi
-
-  if ! addFolder "$src"; then
-    error "Failed to add OEM folder to image!"
-  fi
-
-  if wimlib-imagex extract "$wim" "$idx" "/$xml" "--dest-dir=$tmp" >/dev/null 2>&1; then
-    if ! wimlib-imagex extract "$wim" "$idx" "/$dat" "--dest-dir=$tmp" >/dev/null 2>&1; then
-      if ! wimlib-imagex extract "$wim" "$idx" "/$bak" "--dest-dir=$tmp" >/dev/null 2>&1; then
-        if ! wimlib-imagex update "$wim" "$idx" --command "rename /$xml /$bak" > /dev/null; then
-          warn "failed to backup original answer file ($xml)."
-        fi
-      fi
-    fi
-  fi
-
-  if ! enabled "$MANUAL"; then
-
-    name=$(basename "$asset") || return 1
-    local answer="$tmp/$name"
-
-    info "Adding $name for automatic installation..."
-
-    if ! cp "$asset" "$answer"; then
-      error "Failed to copy answer file to $answer."
-      return 1
-    fi
-
-    removeGeneratedXML "$asset" || return 1
-
-    if [ -z "${CUSTOM_XML:-}" ]; then
-      if ! updateXML "$answer" "$language"; then
-        error "Failed to update answer file: $answer"
-        return 1
-      fi
-    fi
-
-    if ! updateDiskID "$answer" "${DISK_TYPE:-}" "image"; then
-      error "Failed to adjust the Windows installation disk!"
-      exit 85
-    fi
-
-    validateGeneratedXML "$answer" || return 1
-
-    if [ -z "${CUSTOM_XML:-}" ]; then
-      prepareSetupScript "$asset" "$tmp/setup" script || exit 84
-    fi
-
-    if ! wimlib-imagex update "$wim" "$idx" --command "add $answer /$xml" > /dev/null; then
-      MANUAL="Y"
-      warn "failed to add answer file ($name) to ISO image, $FB"
+    if [[ "${id,,}" == *"x86"* ]]; then
+      warn "no \"$driver\" driver available for the 32-bit version of \"$desc\" !"
     else
-      installSetupScript "$script" "$src" || exit 84
-
-      wimlib-imagex update "$wim" "$idx" --command "add $answer /$dat" > /dev/null || true
+      warn "no \"$driver\" driver available for \"$desc\" !"
     fi
 
+    return 1
   fi
 
-  if enabled "$MANUAL"; then
+  [ -d "$path/$driver/$folder" ] || return 0
 
-    removeGeneratedXML "$asset" || return 1
+  case "${id,,}" in
+    "winvista"* )
+      [[ "${driver,,}" == "viorng" ]] && return 0 ;;
+  esac
 
-    wimlib-imagex update "$wim" "$idx" --command "delete --force /$xml" > /dev/null || true
+  local dest="$path/$target/$driver"
 
-    if wimlib-imagex extract "$wim" "$idx" "/$bak" "--dest-dir=$tmp" >/dev/null 2>&1; then
-      if ! wimlib-imagex update "$wim" "$idx" --command "add $tmp/$bak /$xml" > /dev/null; then
-        warn "failed to restore original answer file ($bak)."
-      fi
-    fi
+  mkdir -p "$dest" || return 1
+  cp -Lr "$path/$driver/$folder/." "$dest" || return 1
 
-  fi
-
-  name="$xml"
-  enabled "$MANUAL" && name="$bak"
-  path=$(find "$dir" -maxdepth 1 -type f -iname "$name" -print -quit) || return 1
-
-  if [ -f "$path" ]; then
-    if ! enabled "$MANUAL"; then
-      if ! mv -f "$path" "${path%.*}.org"; then
-        error "Failed to rename answer file: $path"
-        return 1
-      fi
-    else
-      if ! mv -f "$path" "${path%.*}.xml"; then
-        error "Failed to rename answer file: $path"
-        return 1
-      fi
-    fi
-  fi
-
-  rm -rf "$tmp" || return 1
   return 0
 }
 
-removeImage() {
+normalizeBatch() {
 
-  local iso="$1"
+  local file="$1"
+  local bom tmp encoding
 
-  [ ! -f "$iso" ] && return 0
-  [ -n "$CUSTOM" ] && return 0
+  [ ! -s "$file" ] && return 0
 
-  rm -f "$iso" 2> /dev/null || warn "failed to remove $iso !"
+  bom=$(od -An -N2 -tx1 "$file" | tr -d ' \n') || return 1
+
+  # Convert only BOM-marked UTF-16 files; unmarked ANSI and UTF-8 batch files
+  # are deliberately left unchanged.
+  case "$bom" in
+    "fffe" ) encoding="UTF-16LE" ;;
+    "feff" ) encoding="UTF-16BE" ;;
+    * ) return 0 ;;
+  esac
+
+  if ! tmp=$(mktemp "${file}.XXXXXX"); then
+    error "Failed to create temporary batch file!"
+    return 1
+  fi
+
+  if ! tail -c +3 "$file" | iconv -f "$encoding" -t UTF-8 > "$tmp"; then
+    rm -f "$tmp"
+    error "Failed to convert $file from $encoding to UTF-8!"
+    return 1
+  fi
+
+  if ! chmod --reference="$file" "$tmp" || ! mv -f "$tmp" "$file"; then
+    rm -f "$tmp"
+    error "Failed to replace batch file: $file"
+    return 1
+  fi
+
+  return 0
+}
+
+checkBatch() {
+
+  local file="$1"
+
+  local tmp output
+  local matches line
+  local enabled_rules
+
+  [ -s "$file" ] || return 0
+
+  if ! tmp=$(mktemp -d /tmp/blinter.XXXXXX); then
+    warn "failed to create temporary Blinter directory."
+    return 0
+  fi
+
+  local source="your install.bat file"
+  [ -n "${COMMAND:-}" ] && source="your COMMAND variable"
+
+  # Only check rules that indicate likely execution or behavioural failures.
+  enabled_rules="E001,E002,E003,E004,E005,E006,E007,E008"
+  enabled_rules+=",E009,E010,E011,E012,E013,E014,E015,E016"
+  enabled_rules+=",E017,E018,E019,E020,E021,E022,E023,E024"
+  enabled_rules+=",E025,E027,E028,E029,E030,E031,E032,E033,E034"
+  enabled_rules+=",W004,W005,W013,W017,W021,W022,W034,W038,W040"
+
+  if enabled "$DEBUG"; then
+    if LC_ALL=C grep -Pq '[^\x09\x0D\x20-\x7E]' "$file"; then
+      warn "non-ASCII characters were detected in $source and may not execute correctly in Windows Command Prompt."
+    fi
+  fi
+
+  cat > "$tmp/blinter.ini" <<EOC
+[general]
+min_severity = warning
+show_summary = false
+
+[rules]
+enabled_rules = $enabled_rules
+EOC
+
+  output=$(
+    cd "$tmp"
+    python3 -m blinter "$file" 2>&1 || true
+  )
+
+  # Remove header.
+  output=$(
+    awk '
+      /^DETAILED ISSUES:/ {
+        found = 1
+        next
+      }
+
+      found && !started {
+        if (/^-+$/) {
+          started = 1
+        }
+        next
+      }
+
+      started {
+        print
+      }
+    ' <<< "$output"
+  )
+
+  output="${output#"${output%%[!$'\r\n ']*}"}"
+  output="${output%"${output##*[!$'\r\n ']}"}"
+
+  if grep -Eq '^(ERROR|WARNING|SECURITY) LEVEL ISSUES:$' <<< "$output"; then
+
+    warn "possible issues were detected in $source:"
+    printf '\n%s\n\n' "$output" >&2
+  fi
+
+  rm -rf "$tmp" || true
+
+  reportBatchMatches \
+    "$file" \
+    "$source" \
+    '(?<!\\)\\host[.]lan[\\]' \
+    "invalid single-backslash UNC path detected" \
+    'Use "\\host.lan\Data\..." instead of "\host.lan\Data\...".'
+
+  reportBatchMatches \
+    "$file" \
+    "$source" \
+    '(?<![\\[:alnum:]._-])host[.]lan[\\]' \
+    "UNC path without leading backslashes detected" \
+    'Use "\\host.lan\Data\..." instead of "host.lan\Data\...".'
+
+  reportBatchMatches \
+    "$file" \
+    "$source" \
+    '//host[.]lan/' \
+    "invalid forward-slash UNC path detected" \
+    'Use "\\host.lan\Data\..." instead of "//host.lan/Data/...".'
+
+  reportBatchMatches \
+    "$file" \
+    "$source" \
+    '\\\\host[.]lan\\shared(?:[\\/]|$)' \
+    "invalid Samba share name detected" \
+    'The "/shared" folder is exposed to Windows as "\\host.lan\Data".'
+
+  return 0
+}
+
+reportBatchMatches() {
+
+  local file="$1"
+  local source="$2"
+  local pattern="$3"
+  local message="$4"
+  local suggestion="$5"
+
+  local matches line
+  matches=$(grep -Pin "$pattern" "$file" || true)
+
+  [ -n "$matches" ] || return 0
+
+  warn "$message in $source:"
+
+  while IFS= read -r line; do
+    printf '  %s\n' "$line" >&2
+  done <<< "$matches"
+
+  printf '  %s\n\n' "$suggestion" >&2
+
+  return 0
+}
+
+checkMemory() {
+
+  local id="$1"
+  local required name
+
+  required=$(getRequiredMemory "$id") || return
+  RAM_MINIMUM="$required"
+
+  name=$(printVersion "$id" "") || return
+  checkMemoryRequirement "$name" || return
+
+  return 0
+}
+
+setDiskMinimum() {
+
+  local id="$1"
+  local required
+
+  required=$(getRequiredDisk "$id") || return
+  DISK_MINIMUM="$required"
 
   return 0
 }
@@ -1385,118 +1738,6 @@ reserveSambaPorts() {
   # NAT can fall back to user-mode networking after this point,
   # so always protect the Samba listeners for non-DHCP networking.
   HOST_PORTS="${HOST_PORTS:+$HOST_PORTS,}139/tcp,445/tcp"
-
-  return 0
-}
-
-backup () {
-
-  local iso="$1"
-  local count=1
-  local name="unknown"
-  local root="$STORAGE/backups"
-  local file previous failed=""
-
-  previous=$(readState "base") || return 1
-  [ -n "$previous" ] && name="${previous%.*}"
-
-  if ! makeDir "$root"; then
-    error "Failed to create directory \"$root\" !"
-    return 1
-  fi
-
-  local folder="$name"
-  local dir="$root/$folder"
-
-  while [ -d "$dir" ]; do
-    (( count++ ))
-    folder="${name}.${count}"
-    dir="$root/$folder"
-  done
-
-  if ! makeDir "$dir"; then
-    error "Failed to create directory \"$dir\" !"
-    return 1
-  fi
-
-  if [ -f "$iso" ]; then
-    if ! mv -f -- "$iso" "$dir/"; then
-      error "Failed to move \"$iso\" to \"$dir\"."
-      failed="Y"
-    fi
-  fi
-
-  while IFS= read -r -d '' file; do
-    if ! mv -n -- "$file" "$dir/"; then
-      error "Failed to move \"$file\" to \"$dir\"."
-      failed="Y"
-    fi
-  done < <(
-    find "$STORAGE" -maxdepth 1 -type f \
-      \( -iname 'data.*' -or -iname 'windows.*' -or -iname '*.rom' -or -iname '*.vars' \) \
-      -not -iname '*.iso' -print0
-  )
-
-  local find_pid=$!
-
-  if ! wait "$find_pid"; then
-    error "Failed to enumerate files in \"$STORAGE\"."
-    failed="Y"
-  fi
-
-  [ -z "$(ls -A "$dir")" ] && rm -rf "$dir"
-  [ -z "$(ls -A "$root")" ] && rm -rf "$root"
-
-  [ -n "$failed" ] && return 1
-
-  return 0
-}
-
-restoreBootMode() {
-
-  local current="${BOOT_MODE:-}"
-
-  local mode
-  mode=$(readState "mode") || return 1
-
-  [ -n "$mode" ] || return 0
-
-  if [[ "${mode,,}" == "windows_legacy" ]]; then
-    BOOT_MODE="$mode"
-    return 0
-  fi
-
-  case "${current,,}" in
-    "" | "windows" | "windows_plain" )
-      BOOT_MODE="$mode" ;;
-  esac
-
-  return 0
-}
-
-restoreMachine() {
-
-  [[ "${PLATFORM,,}" != "x64" ]] && return 0
-  [[ "${MACHINE,,}" != "q35" ]] && return 0
-
-  MACHINE=""
-  restoreState "MACHINE" "old" || return 1
-  [ -z "$MACHINE" ] && MACHINE="q35"
-
-  return 0
-}
-
-restoreMachineState() {
-
-  restoreState "VGA" "vga" || return 1
-  restoreState "USB" "usb" || return 1
-  restoreState "SOUND" "sound" || return 1
-  restoreState "ADAPTER" "net" || return 1
-  restoreState "CPU_MODEL" "cpu" || return 1
-  restoreState "DISK_TYPE" "type" || return 1
-
-  mergeState "CPU_FLAGS" "flag" "," || return 1
-  mergeState "ARGUMENTS" "args" " " || return 1
 
   return 0
 }

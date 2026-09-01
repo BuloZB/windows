@@ -1,15 +1,14 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1.19
 
 ARG VERSION_ARG="latest"
 FROM scratch AS build-amd64
 
-COPY --from=qemux/qemu:7.43 / /
+COPY --from=qemux/qemu:7.49 --exclude=usr/bin/qemu-system-x86_64 / /
 
 ARG TARGETARCH
 
-ARG VERSION_UDF="1.2.0"
-ARG VERSION_WSDD="1.26"
-ARG VERSION_VIRTIO="1.9.58"
+ARG VERSION_WSDD="1.27"
+ARG VERSION_VIRTIO="1.9.60"
 ARG VERSION_BLINTER="1.0.112"
 
 ARG DEBCONF_NOWARNINGS="yes"
@@ -21,6 +20,7 @@ RUN <<EOF
 
   apt-get update
   apt-get --no-install-recommends -y install \
+    gcab \
     samba \
     mtools \
     wimtools \
@@ -32,18 +32,11 @@ RUN <<EOF
     libarchive-tools
 
   # Install Blinter
-  python3 -m pip install \
-    --break-system-packages \
-    --no-cache-dir \
-    "Blinter==${VERSION_BLINTER}"
+  python3 -m pip install --break-system-packages --root-user-action=ignore --no-cache-dir "Blinter==${VERSION_BLINTER}"
 
   # Install wsddn package
   wget "https://github.com/gershnik/wsdd-native/releases/download/v${VERSION_WSDD}/wsddn_${VERSION_WSDD}_${TARGETARCH}.deb" -O /tmp/wsddn.deb -q --timeout=10
   dpkg -i /tmp/wsddn.deb
-
-  # Install UDFread package
-  wget "https://github.com/qemus/udfread/releases/download/v${VERSION_UDF}/udfread_${VERSION_UDF}_${TARGETARCH}.deb" -O /tmp/udfread.deb -q --timeout=10
-  dpkg -i /tmp/udfread.deb
 
   apt-get clean
   rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
@@ -51,6 +44,8 @@ EOF
 
 COPY --chmod=755 ./src /run/
 COPY --chmod=755 ./assets /run/assets
+COPY --from=qemux/udfread:1.2.0 /udfread /usr/bin/
+COPY --from=qemux/qemu-helios:1.0.0 /usr/bin/qemu-system-x86_64 /usr/bin/
 
 ADD --chmod=664 https://github.com/qemus/virtiso-whql/releases/download/v${VERSION_VIRTIO}-0/virtio-win-${VERSION_VIRTIO}.tar.xz /var/drivers.txz
 

@@ -6,7 +6,6 @@ handleCurlError() {
   local code="$1"
   local server="$2"
   local reason="${3:-}"
-  local signal
 
   if [ -n "$reason" ] && (( code <= 125 )); then
     error "Request to $server servers failed: ${reason%.}."
@@ -22,6 +21,7 @@ handleCurlError() {
         return 1
       fi
 
+      local signal
       signal=$(kill -l "$((code - 128))" 2>/dev/null || true)
 
       case "$signal" in
@@ -29,8 +29,7 @@ handleCurlError() {
         SEGV | ABRT) error "Curl crashed with signal $signal." ;;
         "") error "Curl terminated with exit status $code." ;;
         *) error "Curl terminated due to signal $signal." ;;
-      esac
-      ;;
+      esac ;;
   esac
 
   return 1
@@ -38,10 +37,9 @@ handleCurlError() {
 
 curlRequest() {
 
-  local output="$1"
-  local server="$2"
-  local agent="$3"
-  shift 3
+  local server="$1"
+  local agent="$2"
+  shift 2
 
   local log reason response
 
@@ -50,6 +48,8 @@ curlRequest() {
     return 1
   fi
 
+  # Preserve curl's status under errexit so its stderr can be translated
+  # into a useful error instead of terminating the script immediately.
   {
     response=$(LC_ALL=C curl \
       --silent \
@@ -69,17 +69,15 @@ curlRequest() {
     reason=$(sed -nE 's/^curl: \([0-9]+\) //p' "$log" | tail -n 1)
 
     rm -f "$log"
-    handleCurlError "$rc" "$server" "$reason"
+    handleCurlError "$rc" "$server" "$reason" || :
 
+    (( rc >= 129 )) && return "$rc"
     return 1
   fi
 
   rm -f "$log"
 
-  if [ -n "$output" ]; then
-    printf -v "$output" '%s' "$response"
-  fi
-
+  printf '%s' "$response"
   return 0
 }
 
@@ -93,13 +91,13 @@ downloadWindowsLink() {
   local desc="$6"
   local type="$7"
 
-  local skuId skuJson
-  local linkJson link
-  local ovData ovTime session
   local ovToken="" ovTicks=""
   local profile="606624d44113"
+  local skuId skuJson linkJson
+  local link ovData ovTime session
 
-  # uuidgen: For MacOS (installed by default) and other systems (e.g. with no /proc) that don't have a kernel interface for generating random UUIDs
+  # Prefer the Linux kernel UUID source, with uuidgen as a portable fallback
+  # for macOS and systems without /proc.
   if ! session=$(cat /proc/sys/kernel/random/uuid 2> /dev/null || uuidgen --random); then
     error "Failed to generate session ID!"
     return 1
@@ -112,32 +110,32 @@ downloadWindowsLink() {
     return 1
   fi
 
-  # Microsoft download "protection" requires the sessionId to be whitelisted through vlscppe.microsoft.com/tags
+  # Register the session with Microsoft's anti-abuse endpoint before
+  # requesting SKU or download links.
 
   local orgId="y6jn8c31"
   local vlsUrl="https://vlscppe.microsoft.com/tags?org_id=$orgId&session_id=$session"
 
   enabled "$DEBUG" && echo "Getting Session ID: $session"
 
-  # Permit Session ID
-  curlRequest "" "Microsoft" "$agent" \
+  curlRequest "Microsoft" "$agent" \
     --output /dev/null \
     --header "Accept:" \
     --max-filesize 100K \
-    -- "$vlsUrl" || return 1
+    -- "$vlsUrl" || return
 
-  # Microsoft download "protection" also requires an ov-df.microsoft.com request/reply
-  # 1) Request mdt.js to get w and rticks. InstanceId is (currently) constant.
+  # Complete Microsoft's ov-df challenge by retrieving a token and timing
+  # value, then returning both with the current timestamp.
 
   local instance="560dc9f3-1aa5-4a2f-b63c-9e18f8d0e175"
   local ovUrl="https://ov-df.microsoft.com/mdt.js?instanceId=$instance&PageId=si&session_id=$session"
 
   enabled "$DEBUG" && echo -n "Getting OV data: "
 
-  curlRequest ovData "Microsoft" "$agent" \
+  ovData=$(curlRequest "Microsoft" "$agent" \
     --header "Accept:" \
     --max-filesize 1M \
-    -- "$ovUrl" || return 1
+    -- "$ovUrl") || return
 
   if [[ $ovData =~ [\?\&]w=([A-Fa-f0-9]+) ]]; then
     ovToken="${BASH_REMATCH[1]}"
@@ -156,53 +154,55 @@ downloadWindowsLink() {
 
   sleep 0.2
 
-  # 2) Send a reply with session ID, current epoch and previously retrieved w and rticks
-
   ovTime=$(date +%s%3N)
   ovUrl="https://ov-df.microsoft.com/?session_id=$session&CustomerId=$instance&PageId=si&w=$ovToken&mdt=$ovTime&rticks=$ovTicks"
 
   enabled "$DEBUG" && echo "Sending OV reply: $instance"
 
-  curlRequest "" "Microsoft" "$agent" \
+  curlRequest "Microsoft" "$agent" \
     --output /dev/null \
     --header "Accept:" \
     --max-filesize 100K \
-    -- "$ovUrl" || return 1
+    -- "$ovUrl" || return
 
   enabled "$DEBUG" && echo -n "Getting language SKU ID: "
 
   local skuUrl="https://www.microsoft.com/software-download-connector/api/getskuinformationbyproductedition?profile=$profile&ProductEditionId=$productId&SKU=undefined&friendlyFileName=undefined&Locale=en-US&sessionID=$session"
 
-  curlRequest skuJson "Microsoft" "$agent" \
+  skuJson=$(curlRequest "Microsoft" "$agent" \
     --referer "$url" \
     --header "Accept:" \
     --max-filesize 100K \
-    -- "$skuUrl" || return 1
+    -- "$skuUrl") || return
 
-  { skuId=$(printf '%s\n' "$skuJson" | jq --arg LANG "$language" -r 'first(.Skus[]? | select(.Language == $LANG) | .Id) // empty') 2>/dev/null; local rc=$?; } || :
+  skuId=$(printf '%s\n' "$skuJson" | jq --arg LANG "$language" -r 'first(.Skus[]? | select(.Language == $LANG) | .Id) // empty') 2>/dev/null || skuId=""
 
-  if [ -z "$skuId" ] || [[ "${skuId,,}" == "null" ]] || (( rc != 0 )); then
-    language=$(getLanguage "$lang" "desc")
-    error "No download in the $language language available for $desc!"
+  if [ -z "$skuId" ] || [[ "${skuId,,}" == "null" ]]; then
+    if [[ "${lang,,}" != "en" && "${lang,,}" != "en-"* ]]; then
+      language=$(getLanguage "$lang" "desc")
+      error "No download in the $language language available for $desc!"
+    else
+      error "Microsoft server provided us no SKU ID in response to our request!"
+      info "Response: $skuJson"
+    fi
     return 1
   fi
 
   enabled "$DEBUG" && echo "$skuId"
   enabled "$DEBUG" && echo "Getting ISO download link..."
 
-  # Get ISO download link
-  # If any request is going to be blocked by Microsoft it's always this last one (the previous requests always seem to succeed)
+  # Microsoft normally applies request or IP blocking on this final connector
+  # call rather than during the preceding session setup.
 
   local linkUrl="https://www.microsoft.com/software-download-connector/api/GetProductDownloadLinksBySku?profile=$profile&ProductEditionId=undefined&SKU=$skuId&friendlyFileName=undefined&Locale=en-US&sessionID=$session"
 
-  curlRequest linkJson "Microsoft" "$agent" \
+  linkJson=$(curlRequest "Microsoft" "$agent" \
     --referer "$url" \
     --header "Accept:" \
     --max-filesize 100K \
-    -- "$linkUrl" || return 1
+    -- "$linkUrl") || return
 
   if ! [ "$linkJson" ]; then
-    # This should only happen if there's been some change to how this API works
     error "Microsoft servers gave us an empty response to our request for an automated download."
     return 1
   fi
@@ -217,10 +217,10 @@ downloadWindowsLink() {
     return 1
   fi
 
-  { link=$(printf '%s\n' "$linkJson" | jq --argjson TYPE "$type" -r 'first(.ProductDownloadOptions[]? | select(.DownloadType == $TYPE) | .Uri) // empty') 2>/dev/null; rc=$?; } || :
+  link=$(printf '%s\n' "$linkJson" | jq --argjson TYPE "$type" -r 'first(.ProductDownloadOptions[]? | select(.DownloadType == $TYPE) | .Uri) // empty') 2>/dev/null || link=""
 
-  if [ -z "$link" ] || [[ "${link,,}" == "null" ]] || (( rc != 0 )); then
-    error "Microsoft server gave us no download link to our request for an automated download!"
+  if [ -z "$link" ] || [[ "${link,,}" == "null" ]]; then
+    error "Microsoft server provided us no download link to our request for an automated download!"
     info "Response: $linkJson"
     return 1
   fi
@@ -235,9 +235,8 @@ downloadWindows() {
   local lang="$2"
   local desc="$3"
 
-  local agent language
-  local page productId
-  local type winVer
+  local agent language page rc
+  local productId type winVer
 
   agent=$(getAgent)
   language=$(getLanguage "$lang" "name")
@@ -246,22 +245,18 @@ downloadWindows() {
     "win10x64" )
       productId="2618"
       winVer="10"
-      type="1"
-      ;;
+      type="1" ;;
     "win11x64" )
       productId="3321"
       winVer="11"
-      type="1"
-      ;;
+      type="1" ;;
     "win11arm64" )
       productId="3324"
       winVer="11arm64"
-      type="2"
-      ;;
+      type="2" ;;
     * )
       error "Invalid VERSION specified, value \"$id\" is not recognized!"
-      return 1
-      ;;
+      return 1 ;;
   esac
 
   local url="https://www.microsoft.com/en-us/software-download/windows$winVer"
@@ -271,18 +266,23 @@ downloadWindows() {
 
   if downloadWindowsLink "$productId" "$url" "$agent" "$language" "$lang" "$desc" "$type"; then
     return 0
+  else
+    rc=$?
+    (( rc == 1 )) || return "$rc"
   fi
 
-  sleep 1
+  sleep 1 || return
 
+  # Product edition IDs can change. If the configured ID fails, recover the
+  # current value from Microsoft's public download page and retry once.
   local msg="retrying using a different method..."
   info "Microsoft download request failed, $msg"
   enabled "$DEBUG" && echo "Parsing download page: ${url}"
 
-  curlRequest page "Microsoft" "$agent" \
+  page=$(curlRequest "Microsoft" "$agent" \
     --header "Accept:" \
     --max-filesize 1M \
-    -- "$url" || return 1
+    -- "$url") || return
 
   enabled "$DEBUG" && echo -n "Getting Product edition ID: "
   productId=$(printf '%s' "$page" |
@@ -290,7 +290,7 @@ downloadWindows() {
     grep -Eio "<option[^>]*value=[\"'][0-9]+[\"'][^>]*>[[:space:]]*Windows[^<]*" |
     sed -nE "s/.*value=[\"']([0-9]+)[\"'].*/\1/p" |
     sed -n '1p' |
-    cut -c 1-16 || true)
+    cut -c 1-16) || productId=""
   enabled "$DEBUG" && echo "$productId"
 
   if [ -z "$productId" ]; then
@@ -298,9 +298,7 @@ downloadWindows() {
     return 1
   fi
 
-  if ! downloadWindowsLink "$productId" "$url" "$agent" "$language" "$lang" "$desc" "$type"; then
-    return 1
-  fi
+  downloadWindowsLink "$productId" "$url" "$agent" "$language" "$lang" "$desc" "$type" || return
 
   return 0
 }
@@ -310,8 +308,9 @@ downloadWindowsEval() {
   local id="$1"
   local lang="$2"
   local desc="$3"
-  local culture compare type
-  local agent language winVer
+
+  local compare compare_name link_name
+  local agent culture language type winVer rc
 
   case "${id,,}" in
     "win11${PLATFORM,,}-enterprise-eval" )
@@ -321,8 +320,13 @@ downloadWindowsEval() {
       type="iot"
       winVer="windows-11-iot-enterprise-ltsc-eval" ;;
     "win11${PLATFORM,,}-enterprise-ltsc-eval" )
-      type="ltsc"
-      winVer="windows-11-enterprise" ;;
+      if isPlatform "arm64"; then
+        type="iot"
+        winVer="windows-11-iot-enterprise-ltsc-eval"
+      else
+        type="ltsc"
+        winVer="windows-11-enterprise"
+      fi ;;
     "win2025-eval" )
       type="server"
       winVer="windows-server-2025" ;;
@@ -348,91 +352,166 @@ downloadWindowsEval() {
   agent=$(getAgent)
   culture=$(getLanguage "$lang" "culture")
 
-  local country="${culture#*-}"
-  local link="" links page
+  local country="${culture##*-}"
+  local -a culture_keys=() link_list=()
+  local candidate culture_key key redirect redirect_key
+  local link="" link_index=-1 links page matched all_links
   local url="https://www.microsoft.com/en-us/evalcenter/download-$winVer"
 
   enabled "$DEBUG" && echo "Parsing download page: ${url}"
 
-  curlRequest page "Microsoft" "$agent" \
+  page=$(curlRequest "Microsoft" "$agent" \
     --location \
     --max-filesize 1M \
-    -- "$url" || return 1
+    -- "$url") || return
 
   if ! [ "$page" ]; then
-    # This should only happen if there's been some change to where this download page is located
-    error "Windows server download page gave us an empty response"
+    error "Evaluation Center download page gave us an empty response"
     return 1
   fi
 
   enabled "$DEBUG" && echo "Getting download link.."
 
   # Normalize HTML-encoded query separators before extracting fwlinks.
-  page=${page//&amp;/&}
-  page=${page//&#38;/&}
+  page=${page//&amp;/\&}
+  page=${page//&#38;/\&}
 
-  links=$(printf '%s\n' "$page" |
+  all_links=$(printf '%s\n' "$page" |
     grep -Eio "https://go\.microsoft\.com/fwlink(/p)?/\?[^\"'<>[:space:]]+" |
+    awk 'NF && !seen[$0]++') || {
+    error "Evaluation Center download page gave us no download link!"
+    return 1
+  }
+
+  # Older Evaluation Center pages identify the language directly in the
+  # fwlink query. Keep that efficient path when those parameters are usable.
+  links=$(printf '%s\n' "$all_links" |
     grep -Ei '(^|[?&])culture='"${culture,,}"'(&|$)' |
-    grep -Ei '(^|[?&])country='"${country,,}"'(&|$)') || {
-    # This should only happen if there's been some change to the download endpoint web address
+    grep -Ei '(^|[?&])country='"${country,,}"'(&|$)') || links=""
+
+  if [ -z "$links" ]; then
+
+    culture_key="${culture,,}"
+    culture_key="${culture_key//[^[:alnum:]]/}"
+    culture_keys=("$culture_key")
+
+    case "$culture_key" in
+      "jajp" ) culture_keys+=("jpjp") ;;
+      "zhtw" ) culture_keys+=("cntw") ;;
+    esac
+
+    # Current Evaluation Center pages reuse en-US query parameters for every
+    # language. Their first redirect target still carries the actual locale,
+    # so inspect that target without following the complete download chain.
+    while IFS= read -r candidate; do
+
+      [ -n "$candidate" ] || continue
+
+      redirect=$(curlRequest "Microsoft" "$agent" \
+        --output /dev/null \
+        --write-out "%{redirect_url}" \
+        --head \
+        -- "$candidate") || {
+          rc=$?
+          (( rc == 1 )) || return "$rc"
+          continue
+        }
+
+      [ -n "$redirect" ] || continue
+
+      # Match against the complete redirect URL so locale path segments are
+      # recognized as well as locale markers in the target filename.
+      redirect_key="${redirect%%[?#]*}"
+      redirect_key="${redirect_key,,}"
+      redirect_key="${redirect_key//[^[:alnum:]]/}"
+      matched=""
+
+      for key in "${culture_keys[@]}"; do
+        [[ "$redirect_key" == *"$key"* ]] || continue
+        matched="Y"
+        break
+      done
+
+      [ -n "$matched" ] || continue
+
+      [ -n "$links" ] && links+=$'\n'
+      links+="$candidate"
+
+    done <<< "$all_links"
+
+  fi
+
+  if [ -z "$links" ]; then
+    # Distinguish a changed or missing English page from an unavailable
+    # translation for an otherwise supported product.
     if [[ "${lang,,}" == "en" || "${lang,,}" == "en-"* ]]; then
-      error "Windows server download page gave us no download link!"
+      error "Evaluation Center download page gave us no download link!"
     else
       language=$(getLanguage "$lang" "desc")
       error "No download in the $language language available for $desc!"
     fi
     return 1
-  }
+  fi
 
+  mapfile -t link_list <<< "$links"
+
+  # Evaluation pages currently expose several matching fwlinks in a known
+  # product/platform order, so select the entry for the requested variant.
   case "$type" in
     "iot" )
       case "${PLATFORM,,}" in
         "x64" )
-          link=$(printf '%s\n' "$links" | head -n 1) ;;
+          link_index=0 ;;
         "arm64" )
-          link=$(printf '%s\n' "$links" | head -n 2 | tail -n 1) ;;
+          link_index=1 ;;
       esac ;;
     "ltsc" )
       case "${PLATFORM,,}" in
         "x64" )
-          link=$(printf '%s\n' "$links" | head -n 2 | tail -n 1) ;;
+          link_index=1 ;;
       esac ;;
     "enterprise" )
       case "${PLATFORM,,}" in
         "x64" )
           if [[ "$winVer" != "windows-10"* ]]; then
-            link=$(printf '%s\n' "$links" | head -n 1)
+            link_index=0
           else
-            link=$(printf '%s\n' "$links" | head -n 2 | tail -n 1)
+            link_index=1
           fi ;;
         "arm64" )
-          link=$(printf '%s\n' "$links" | head -n 2 | tail -n 1) ;;
+          link_index=1 ;;
       esac ;;
     "server" )
       case "${PLATFORM,,}" in
         "x64" )
-          link=$(printf '%s\n' "$links" | head -n 1) ;;
+          link_index=0 ;;
       esac ;;
     * )
       error "Invalid type specified, value \"$type\" is not recognized!" && return 1 ;;
   esac
 
-  [ -z "$link" ] && error "Could not parse download link from page!" && return 1
+  if (( link_index < 0 || link_index >= ${#link_list[@]} )); then
+    error "Could not find the requested download link on the Evaluation Center page!"
+    return 1
+  fi
 
-  # Follow redirect so proceeding log message is useful
-  # This is a request we make that Fido doesn't
+  link="${link_list[$link_index]}"
 
-  curlRequest link "Microsoft" "$agent" \
+  # Resolve the fwlink now so later logging and platform validation use the
+  # actual ISO URL rather than Microsoft's generic redirect.
+
+  link=$(curlRequest "Microsoft" "$agent" \
     --location \
     --output /dev/null \
     --write-out "%{url_effective}" \
     --head \
-    -- "$link" || return 1
+    -- "$link") || return
 
   local lower="${link,,}"
   local separator='(^|[[:space:]_./-])'
 
+  # Guard against page-order changes resolving to the wrong architecture
+  # before downloading a multi-gigabyte image.
   case "${PLATFORM,,}" in
     "x64" )
       if [[ "$lower" =~ ${separator}(arm64|a64) ]]; then
@@ -450,6 +529,8 @@ downloadWindowsEval() {
       fi ;;
   esac
 
+  # During debug verification, compare the resolved filename with the static
+  # catalog entry to expose unexpected changes on Microsoft's page.
   if enabled "$DEBUG" && enabled "$VERIFY" && [[ "${lang,,}" == "en"* ]]; then
 
     compare=$(getMido "$id" "$lang" "")
@@ -472,111 +553,15 @@ downloadWindowsEval() {
   return 0
 }
 
-getMidoDetected() {
-
-  # Return the answer-file identity for the Microsoft source that actually
-  # succeeded without changing the global DETECTED value.
-
-  local version="${1,,}"
-  local source="${2,,}"
-  local current="$3"
-  local default="$version"
-  local detected
-
-  [ -z "$source" ] && source="$version"
-
-  # Preserve a DETECTED value that existed before SUGGEST was assigned.
-  if enabled "${DETECTED_ORG:-}"; then
-    echo "$current"
-    return 0
-  fi
-
-  # Derive the normal answer-file identity from the requested download route.
-  case "$default" in
-    *"-enterprise-ltsc-eval" )
-      default="${default%-enterprise-ltsc-eval}-ltsc"
-      ;;
-    *"-enterprise-iot-eval" )
-      default="${default%-enterprise-iot-eval}-iot"
-      ;;
-    *"-eval" )
-      default="${default%-eval}"
-      ;;
-  esac
-
-  # Preserve a genuinely different DETECTED override.
-  if [ -n "$current" ] && [[ "${current,,}" != "$default" ]]; then
-    echo "$current"
-    return 0
-  fi
-
-  # Select the answer-file identity for the source that actually succeeded.
-  case "$source" in
-    *"-enterprise-ltsc-eval" )
-      detected="${source%-enterprise-ltsc-eval}-ltsc-eval"
-      ;;
-    *"-enterprise-iot-eval" )
-      detected="${source%-enterprise-iot-eval}-iot-eval"
-      ;;
-    *"-eval" )
-      detected="$source"
-      ;;
-    * )
-      detected="${current:-$default}"
-      ;;
-  esac
-
-  echo "$detected"
-  return 0
-}
-
-downloadWindowsLtsc() {
-
-  local id="$1"
-  local lang="$2"
-  local desc="$3"
-  local alternate alternate_desc
-
-  case "${id,,}" in
-    "win11${PLATFORM,,}-enterprise-iot-eval" )
-      alternate="win11${PLATFORM,,}-enterprise-ltsc-eval"
-      ;;
-    "win11${PLATFORM,,}-enterprise-ltsc-eval" )
-      alternate="win11${PLATFORM,,}-enterprise-iot-eval"
-      ;;
-    * )
-      error "Invalid VERSION specified, value \"$id\" is not recognized!"
-      return 1
-      ;;
-  esac
-
-  if downloadWindowsEval "$id" "$lang" "$desc" > /dev/null 2>&1; then
-    MIDO_SOURCE="$id"
-    return 0
-  fi
-
-  alternate_desc=$(printEdition "$alternate" "$alternate" "Y")
-
-  info "Primary download source failed, trying $alternate_desc instead..."
-
-  if downloadWindowsEval "$alternate" "$lang" "$alternate_desc"; then
-    MIDO_SOURCE="$alternate"
-    warn "the requested $desc was unavailable, using $alternate_desc instead."
-    return 0
-  fi
-
-  return 1
-}
-
 getWindows() {
 
   local version="$1"
   local lang="$2"
   local desc="$3"
   local web_desc="$4"
-  local language edition
 
-  MIDO_SOURCE=""
+  local language edition rc
+
   MIDO_STATIC="N"
 
   language=$(getLanguage "$lang" "desc")
@@ -586,107 +571,87 @@ getWindows() {
   local web_msg="Requesting $web_desc from the Microsoft servers..."
   info "$msg" && html "$web_msg"
 
+  # These sources are only published in English, so avoid trying download
+  # routes that cannot satisfy the requested language.
   case "${version,,}" in
     "win2008r2"* | \
     "win81${PLATFORM,,}"* | \
-    "win10${PLATFORM,,}-enterprise"* | \
+    "win10${PLATFORM,,}-enterprise-ltsc-eval" | \
     "win11${PLATFORM,,}-enterprise-iot-eval" )
+
       if [[ "${lang,,}" != "en" && "${lang,,}" != "en-"* ]]; then
         error "No download in the $language language available for $edition!"
         MIDO_URL=""
         return 1
       fi ;;
+
   esac
 
+  # ARM64 downloads exist only for the explicitly supported Windows 11
+  # routes; all other catalog entries remain x64-only.
   case "${version,,}" in
     "win10x64" ) ;;
     "win11${PLATFORM,,}" ) ;;
     "win11${PLATFORM,,}-enterprise"* ) ;;
     * )
-      if [[ "${PLATFORM,,}" != "x64" ]]; then
+
+      if ! isPlatform "x64"; then
         error "No download for the ${PLATFORM^^} platform available for $edition!"
         MIDO_URL=""
         return 1
       fi ;;
+
   esac
 
+  # Prefer live Microsoft download routes. Unsupported or failed live routes
+  # fall through to the configured static catalog below.
   case "${version,,}" in
+
     "win10x64" | "win11${PLATFORM,,}" )
 
       if downloadWindows "$version" "$lang" "$edition"; then
-        MIDO_SOURCE="$version"
         return 0
-      fi ;;
-
-    "win11${PLATFORM,,}-enterprise-iot-eval" | \
-    "win11${PLATFORM,,}-enterprise-ltsc-eval" )
-
-      downloadWindowsLtsc "$version" "$lang" "$edition" && return 0
-      ;;
+      else
+        rc=$?
+      fi
+      
+      (( rc == 1 )) || return "$rc" ;;
 
     "win11${PLATFORM,,}-enterprise"* )
 
       if downloadWindowsEval "$version" "$lang" "$edition"; then
-        MIDO_SOURCE="$version"
         return 0
-      fi ;;
+      else
+        rc=$?
+      fi
+      
+      (( rc == 1 )) || return "$rc" ;;
 
     "win2025-eval" | "win2022-eval" | "win2019-eval" | \
     "win2019-hv" | "win2016-eval" | "win2012r2-eval" )
 
       if downloadWindowsEval "$version" "$lang" "$edition"; then
-        MIDO_SOURCE="$version"
         return 0
-      fi ;;
+      else
+        rc=$?
+      fi
+      
+      (( rc == 1 )) || return "$rc" ;;
 
     "win2008r2"*| "win81${PLATFORM,,}"* | "win10${PLATFORM,,}-enterprise"* ) ;;
 
     * )
       error "Invalid VERSION specified, value \"$version\" is not recognized!"
-      return 1
-      ;;
+      return 1 ;;
+
   esac
 
+  # Static catalog URLs are the last resort after live Microsoft methods are
+  # unavailable or have failed.
   MIDO_URL=$(getMido "$version" "$lang" "")
   [ -z "$MIDO_URL" ] && return 1
 
   MIDO_STATIC="Y"
-
-  if [[ "${version,,}" == "win2008r2"* ]]; then
-    MIDO_SOURCE="win2008r2-eval"
-    return 0
-  fi
-
-  MIDO_SOURCE="$version"
-  return 0
-}
-
-getBuild() {
-
-  local id="$1"
-  local ret="$2"
-  local url=""
-  local name=""
-  local build="$3"
-  local edition=""
-  local file="catalog.xml"
-
-  case "${id,,}" in
-    "win11${PLATFORM,,}" )
-      name="Windows 11 Pro"
-      url="https://worproject.com/dldserv/esd/getcatalog.php?build=${build}&arch=${PLATFORM^^}&edition=Professional" ;;
-    "win11${PLATFORM,,}-enterprise" | "win11${PLATFORM,,}-enterprise-eval")
-      name="Windows 11 Enterprise"
-      url="https://worproject.com/dldserv/esd/getcatalog.php?build=${build}&arch=${PLATFORM^^}&edition=Enterprise" ;;
-  esac
-
-  case "${ret,,}" in
-    "url" ) echo "$url" ;;
-    "file" ) echo "$file" ;;
-    "name" ) echo "$name" ;;
-    "edition" ) echo "$edition" ;;
-    *) echo "";;
-  esac
 
   return 0
 }
@@ -695,14 +660,18 @@ getCatalog() {
 
   local id="$1"
   local ret="$2"
-  local url=""
-  local name=""
-  local edition=""
+  local source="${3:-microsoft}"
+
   local file="catalog.cab"
+  local url="" name="" edition=""
 
   if [[ "${id,,}" == "win11"* ]] && ! isCompatible; then
     # ARMv8.0 cannot run Windows 11 builds 24H2 and up.
-    getBuild "$1" "$2" "22631.2861" && return 0
+    getWorCatalog "$1" "$2" "22631.2861" && return 0
+  fi
+
+  if [[ "${source,,}" == "wor" ]]; then
+    getWorCatalog "$1" "$2" && return 0
   fi
 
   case "${id,,}" in
@@ -728,21 +697,239 @@ getCatalog() {
     "url" ) echo "$url" ;;
     "file" ) echo "$file" ;;
     "name" ) echo "$name" ;;
-    "edition" ) echo '[Edition="'"${edition}"'"]' ;;
+    "edition" ) echo "$edition" ;;
     *) echo "";;
   esac
 
   return 0
 }
 
-getXmlTag() {
+getWorCatalog() {
 
-  local tag="$1"
-  local file="$2"
+  local id="$1"
+  local ret="$2"
+  local build="${3:-}"
 
-  xmllint --nonet --xpath "//$tag" "$file" 2>/dev/null | sed -E -e "s/<[\/]?$tag>//g" || true
+  local file="catalog.xml"
+  local name="" filter="" url=""
+  local version="" edition="" arch=""
+
+  case "${PLATFORM,,}" in
+    "x64" ) arch="x64" ;;
+    "arm64" ) arch="ARM64" ;;
+  esac
+
+  case "${id,,}" in
+    "win11${PLATFORM,,}" )
+      version="11"
+      filter="Professional"
+      name="Windows 11 Pro" ;;
+    "win10${PLATFORM,,}" )
+      version="10"
+      filter="Professional"
+      name="Windows 10 Pro" ;;
+    "win11${PLATFORM,,}-enterprise" | "win11${PLATFORM,,}-enterprise-eval")
+      version="11"
+      filter="Enterprise"
+      name="Windows 11 Enterprise" ;;
+    "win10${PLATFORM,,}-enterprise" | "win10${PLATFORM,,}-enterprise-eval" )
+      version="10"
+      filter="Enterprise"
+      name="Windows 10 Enterprise" ;;
+  esac
+
+  if [ -n "$version" ] && [ -n "$arch" ]; then
+    url="https://worproject.com/dldserv/esd/getcatalog.php?ver=${version}&arch=${arch}&edition=${filter}"
+    [ -n "$build" ] && url+="&build=${build}"
+  fi
+
+  case "${ret,,}" in
+    "url" ) echo "$url" ;;
+    "file" ) echo "$file" ;;
+    "name" ) echo "$name" ;;
+    "edition" ) echo "$edition" ;;
+    *) echo "";;
+  esac
 
   return 0
+}
+
+parseESD() {
+
+  local xml="$1"
+  local version="$2"
+  local lang="$3"
+  local desc="$4"
+  local edition="$5"
+  local culture="$6"
+
+  local xmlFile="${xml##*/}"
+  local file_size file_edition file_culture
+  local file_path file_sum file_sha1 file_sha256
+  local file_match=0 language_match=0
+  local records architecture language separator=$'\x1f'
+  local upper="ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  local lower="abcdefghijklmnopqrstuvwxyz"
+
+  ESD=""
+  ESD_SUM=""
+  ESD_SIZE=""
+
+  # Microsoft catalogs may use different XML namespaces, tag casing, and checksum
+  # algorithms. Flatten the catalog once so all selection logic remains in Bash.
+  local lname="translate(local-name(), '$upper', '$lower')"
+
+  if ! records=$(xmlstarlet sel -T -t \
+      -m "//*[$lname='file']" \
+        -v "normalize-space(*[$lname='architecture'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='edition'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='languagecode'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='filepath'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='sha256'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='sha1'][1])" -o "$separator" \
+        -v "normalize-space(*[$lname='size'][1])" \
+        -n \
+      "$xml" 2>/dev/null); then
+
+    error "Failed to parse $xmlFile!"
+    return 1
+  fi
+
+  # Track product/platform and language matches separately so failures can
+  # distinguish an unavailable edition from an unavailable translation.
+  while IFS="$separator" read -r \
+    architecture file_edition file_culture \
+    file_path file_sha256 file_sha1 file_size; do
+
+    [ -n "$architecture$file_path$file_sha256$file_sha1$file_size$file_culture$file_edition" ] || continue
+
+    [ "${architecture,,}" = "${PLATFORM,,}" ] || continue
+
+    if [ -n "$edition" ] &&
+      [ "${file_edition,,}" != "${edition,,}" ]; then
+      continue
+    fi
+
+    file_match=1
+
+    [ "${file_culture,,}" = "${culture,,}" ] || continue
+
+    language_match=1
+    file_sum="${file_sha256:-$file_sha1}"
+
+    ESD="$file_path"
+    ESD_SUM="$file_sum"
+    ESD_SIZE="$file_size"
+    break
+
+  done <<< "$records"
+
+  if (( ! file_match )); then
+    desc=$(printEdition "$version" "$desc" "Y")
+    error "No download link available for $desc!"
+    return 1
+  fi
+
+  if (( ! language_match )); then
+    desc=$(printEdition "$version" "$desc" "Y")
+    language=$(getLanguage "$lang" "desc")
+    error "No download in the $language language available for $desc!"
+    return 1
+  fi
+
+  if [ -z "$ESD" ]; then
+    error "Failed to find ESD URL in $xmlFile!"
+    return 1
+  fi
+
+  if [ -z "$ESD_SUM" ]; then
+    error "Failed to find ESD checksum in $xmlFile!"
+    return 1
+  fi
+
+  if [ -z "$ESD_SIZE" ]; then
+    error "Failed to find ESD filesize in $xmlFile!"
+    return 1
+  fi
+
+  return 0
+}
+
+getCatalogError() {
+
+  local file="$1"
+  local result=""
+
+  [ -s "$file" ] || return 0
+
+  # Prefer leaf text when the response is parseable XML, separating adjacent
+  # elements so HTML error pages remain readable. Fall back to the beginning
+  # of a plain-text response when XML parsing fails.
+  result=$(xmlstarlet sel -T -t \
+    -m '//*[not(*) and normalize-space()]' \
+      -v 'normalize-space(.)' -o ' ' \
+    "$file" 2>/dev/null) || result=$(head -c 1024 -- "$file" 2>/dev/null || :)
+
+  # Keep upstream error details useful without allowing control sequences,
+  # multiline output, or a complete HTML error page into the application log.
+  result=$(
+    printf '%s' "$result" | \
+      LC_ALL=C tr -cd '\11\12\15\40-\176' | \
+      sed 's/<[^>]*>/ /g' | tr '\r\n\t' '   ' | \
+      sed 's/[[:space:]][[:space:]]*/ /g; s/^ //; s/ $//'
+  )
+
+  if (( ${#result} > 500 )); then
+    result="${result:0:500}..."
+  fi
+
+  printf '%s' "$result"
+  return 0
+}
+
+validateESDCatalog() {
+
+  local xml="$1"
+  local provider="$2"
+
+  local metadata root fileCount 
+  local separator=$'\x1f' response
+  local upper='ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  local lower='abcdefghijklmnopqrstuvwxyz'
+
+  if [ ! -s "$xml" ]; then
+    error "$provider returned an empty ESD catalog!"
+    return 1
+  fi
+
+  # Successful Microsoft and WoR responses contain an MCT document with at
+  # least one File record. Reject API error tokens and unrelated XML before
+  # parseESD can misreport them as a products.xml parsing failure.
+  if metadata=$(xmlstarlet sel \
+      -T -t \
+      -v "translate(local-name(/*), '$upper', '$lower')" -o "$separator" \
+      -v "count(/*[translate(local-name(), '$upper', '$lower')='mct']//*[translate(local-name(), '$upper', '$lower')='file'])" \
+      "$xml" 2>/dev/null); then
+
+    IFS="$separator" read -r root fileCount <<< "$metadata"
+
+    if [ "$root" = "mct" ] &&
+        [[ "$fileCount" =~ ^[0-9]+$ ]] &&
+        (( fileCount > 0 )); then
+      return 0
+    fi
+
+  fi
+
+  response=$(getCatalogError "$xml") || response=""
+
+  if [ -n "$response" ]; then
+    error "$provider returned: $response"
+  else
+    error "$provider returned an invalid ESD catalog!"
+  fi
+
+  return 1
 }
 
 getESD() {
@@ -751,27 +938,32 @@ getESD() {
   local version="$2"
   local lang="$3"
   local desc="$4"
-  local file result culture
-  local language edition catalog
-  local xmlFile="products.xml"
-  local esdFile="esd_edition.xml"
-  local filterFile="products_filter.xml"
-  local log
+  local source="${5:-microsoft}"
 
-  file=$(getCatalog "$version" "file")
-  catalog=$(getCatalog "$version" "url")
+  local xmlFile="products.xml"
+  local file culture provider
+  local edition catalog log rc=0
+
   culture=$(getLanguage "$lang" "culture")
-  edition=$(getCatalog "$version" "edition")
+  file=$(getCatalog "$version" "file" "$source")
+  catalog=$(getCatalog "$version" "url" "$source")
+  edition=$(getCatalog "$version" "edition" "$source")
 
   if [ -z "$file" ] || [ -z "$catalog" ]; then
     error "Invalid VERSION specified, value \"$version\" is not recognized!"
     return 1
   fi
 
-  local msg="Downloading catalog from the Microsoft servers..."
+  provider="Microsoft"
+  [[ "${file,,}" == *.xml ]] && provider="WoR"
+
+  local msg="Downloading ESD catalog..."
   info "$msg" && html "$msg"
 
-  rm -rf "$dir"
+  if ! rm -rf "$dir"; then
+    error "Failed to remove directory \"$dir\" !"
+    return 1
+  fi
 
   if ! makeDir "$dir"; then
     error "Failed to create directory \"$dir\" !"
@@ -783,10 +975,12 @@ getESD() {
     return 1
   fi
 
+  # Preserve wget's status under errexit so its log can provide the actual
+  # server or filesystem failure reason.
   {
     LC_ALL=C wget "$catalog" -O "$dir/$file" --no-verbose --timeout=30 \
       --no-http-keep-alive --output-file="$log"
-    local rc=$?
+    rc=$?
   } || :
 
   if (( rc != 0 )); then
@@ -808,12 +1002,18 @@ getESD() {
     fi
 
     rm -f "$log"
+
+    (( rc >= 129 )) && return "$rc"
     return 1
   fi
 
   rm -f "$log"
 
-  if [[ "$file" == *".xml" ]]; then
+  # Microsoft catalogs arrive as CAB archives. WoR catalogs are returned as
+  # XML and must be validated before they are published as products.xml.
+  if [[ "${file,,}" == *.xml ]]; then
+
+    validateESDCatalog "$dir/$file" "$provider" || return 1
 
     if ! mv -f "$dir/$file" "$dir/$xmlFile"; then
       error "Failed to rename $file to $xmlFile."
@@ -832,61 +1032,18 @@ getESD() {
 
   fi
 
-  if [ ! -f "$dir/$xmlFile" ] || [ ! -s "$dir/$xmlFile" ]; then
+  if [ ! -s "$dir/$xmlFile" ]; then
     error "Failed to find $xmlFile in $file!"
     return 1
   fi
 
-  local query='//File[Architecture="'${PLATFORM,,}'"]'"${edition}"''
-  result=$(xmllint --nonet --xpath "${query}" "$dir/$xmlFile" 2>/dev/null || true)
-
-  if [ -z "$result" ]; then
-
-    query='//File[Architecture="'${PLATFORM^^}'"]'"${edition}"''
-    result=$(xmllint --nonet --xpath "${query}" "$dir/$xmlFile" 2>/dev/null || true)
-
-    if [ -z "$result" ]; then
-      desc=$(printEdition "$version" "$desc" "Y")
-      language=$(getLanguage "$lang" "desc")
-      error "No download link available for $desc!"
-      return 1
-    fi
-
+  # Validate extracted Microsoft catalogs as well, so parseESD only receives
+  # the catalog format it expects.
+  if [[ "${file,,}" != *.xml ]]; then
+    validateESDCatalog "$dir/$xmlFile" "$provider" || return 1
   fi
 
-  echo -e '<Catalog>' > "$dir/$filterFile"
-  echo "$result" >> "$dir/$filterFile"
-  echo -e '</Catalog>'>> "$dir/$filterFile"
-
-  result=$(xmllint --nonet --xpath "//File[LanguageCode=\"${culture,,}\"]" "$dir/$filterFile" 2>/dev/null || true)
-
-  if [ -z "$result" ]; then
-    desc=$(printEdition "$version" "$desc" "Y")
-    language=$(getLanguage "$lang" "desc")
-    error "No download in the $language language available for $desc!"
-    return 1
-  fi
-
-  echo "$result" > "$dir/$esdFile"
-
-  ESD=$(getXmlTag "FilePath" "$dir/$esdFile")
-
-  if [ -z "$ESD" ]; then
-    error "Failed to find ESD URL in $esdFile!"
-    return 1
-  fi
-
-  ESD_SUM=$(getXmlTag "Sha1" "$dir/$esdFile")
-
-  if [ -z "$ESD_SUM" ]; then
-    error "Failed to find ESD checksum in $esdFile!"
-    return 1
-  fi
-
-  ESD_SIZE=$(getXmlTag "Size" "$dir/$esdFile")
-
-  if [ -z "$ESD_SIZE" ]; then
-    error "Failed to find ESD filesize in $esdFile!"
+  if ! parseESD "$dir/$xmlFile" "$version" "$lang" "$desc" "$edition" "$culture"; then
     return 1
   fi
 
@@ -896,13 +1053,22 @@ getESD() {
 
 isCompressed() {
 
-  local url="${1%%\?*}"
+  local url="${1%%[\?#]*}"
+  local file
+
+  file=$(basename "$url")
+  printf -v file '%b' "${file//%/\\x}"
+
+  # The ReactOS latest-build endpoint returns an archive without a filename
+  # extension, so recognize its path explicitly.
+  case "${file,,}" in
+    *.7z | *.zip | *.rar | *.tar | *.cab | *.cpio | \
+    *.lzh | *.lha | *.xar )
+      return 0 ;;
+  esac
 
   case "${url,,}" in
-    *.7z | *.zip | *.rar | *.tar | *.cab | *.cpio | \
-    *.lzh | *.lha | *.xar | */latest-x86-gcc-lin-rel )
-      return 0
-      ;;
+    */latest-x86-gcc-lin-rel ) return 0 ;;
   esac
 
   return 1
@@ -921,49 +1087,42 @@ verifyFile() {
     fi
   fi
 
-  local algo="SHA256"
-  local hash
+  local type="ISO" algo="SHA256" hash
 
   [ -z "$check" ] && return 0
   enabled "$VERIFY" || return 0
-  [[ "${#check}" == "40" ]] && algo="SHA1"
 
-  local msg="Verifying downloaded ISO..."
+  # Microsoft ESD catalogs publish SHA1, while current mirror metadata normally
+  # uses SHA256; the digest length identifies which algorithm is required.
+  [[ "${#check}" == "40" ]] && algo="SHA1"
+  [[ "${iso,,}" == *.esd ]] && type="ESD file"
+
+  local msg="Verifying downloaded $type..."
   info "$msg" && html "$msg"
 
   if [[ "${algo,,}" != "sha256" ]]; then
 
     hash=$(sha1sum "$iso" | cut -f1 -d' ') || {
       local rc=$?
-
-      if (( rc >= 129 )); then
-        exit "$rc"
-      fi
-
       error "Failed to calculate SHA1 checksum for $iso!"
-      return 1
+      return "$rc"
     }
 
   else
 
     hash=$(sha256sum "$iso" | cut -f1 -d' ') || {
       local rc=$?
-
-      if (( rc >= 129 )); then
-        exit "$rc"
-      fi
-
       error "Failed to calculate SHA256 checksum for $iso!"
-      return 1
+      return "$rc"
     }
 
   fi
 
-  if [[ "$hash" == "$check" ]]; then
-    info "Successfully verified ISO!" && return 0
+  if [[ "${hash,,}" == "${check,,}" ]]; then
+    info "Successfully verified $type!" && return 0
   fi
 
-  error "The downloaded file has an unknown $algo checksum: $hash , as the expected value was: $check. Please report this at $SUPPORT/issues"
+  warn "the downloaded file has an unknown $algo checksum: $hash , as the expected value was: $check. Please report this at $SUPPORT/issues"
   return 1
 }
 
@@ -975,13 +1134,20 @@ downloadFile() {
   local desc="$4"
   local web_desc="$5"
   local connections="${6:-1}"
+
+  local domain parent
   local msg="Downloading $web_desc"
   local console_msg="Downloading $desc"
-  local domain dots
 
-  domain=$(echo "$url" | awk -F/ '{print $3}')
-  dots=$(echo "$domain" | tr -cd '.' | wc -c)
-  (( dots > 1 )) && domain=$(expr "$domain" : '.*\.\(.*\..*\)')
+  # Keep mirror messages concise by reducing subdomains to the final two
+  # labels, while Microsoft downloads retain the generic description.
+  domain="${url#*://}"
+  domain="${domain%%/*}"
+
+  if [[ "$domain" == *.*.* ]]; then
+    parent="${domain#*.}"
+    [ -n "$parent" ] && domain="$parent"
+  fi
 
   if [ -n "$domain" ] && [[ "${domain,,}" != *"microsoft.com" ]]; then
     console_msg="Downloading $desc from $domain"
@@ -1004,32 +1170,34 @@ tryDownload() {
   local url="$2"
   local sum="$3"
   local size="$4"
-  local desc="$6"
-  local seconds="$7"
-  local web_desc="$8"
+  local desc="$5"
+  local seconds="$6"
+  local web_desc="$7"
+
   local total minimum="104857600"
 
+  if [ -z "$iso" ] || [ -z "$url" ]; then
+    error "Invalid download parameters!"
+    return 1
+  fi
+  
+  # Compressed archives can legitimately be much smaller than the ISO they
+  # contain, so use a lower sanity threshold until extraction.
   if isCompressed "$url"; then
     minimum="10485760"
   fi
 
-  if downloadRetry \
-      "$iso" \
-      "${CONNECTIONS:-1}" \
-      "$seconds" \
-      "$desc" \
-      "$minimum" \
-      "$iso" \
-      "$url" \
-      "$size" \
-      "$desc" \
-      "$web_desc"; then
-    local rc=0
-  else
-    local rc=$?
-  fi
-
-  (( rc == 0 )) || return "$rc"
+  downloadRetry \
+    "$iso" \
+    "${CONNECTIONS:-1}" \
+    "$seconds" \
+    "$desc" \
+    "$minimum" \
+    "$iso" \
+    "$url" \
+    "$size" \
+    "$desc" \
+    "$web_desc" || return
 
   # The shared helper already inspected the file, so this should
   # only fail if the downloaded file was removed unexpectedly afterward.
@@ -1039,12 +1207,16 @@ tryDownload() {
   fi
 
   # Status 2 means the completed download failed deterministic validation.
-  if ! verifyFile "$iso" "$size" "$total" "$sum"; then
+  verifyFile "$iso" "$size" "$total" "$sum" || {
+    local rc=$?
+    (( rc == 1 )) || return "$rc"
+
     if ! rm -f -- "$iso" "$iso.aria2"; then
       warn "failed to remove invalid download \"$iso\"!"
     fi
+
     return 2
-  fi
+  }
 
   # Extract the .iso from the compressed archive if needed.
   isCompressed "$url" && UNPACK="Y"
@@ -1058,10 +1230,10 @@ fallbackEnglish() {
   local version="$2"
   local lang="$3"
   local desc="$4"
-  local web_desc="$5"
-  local culture web_msg
 
+  local culture
   local msg="No working download method was found for $desc, falling back to English..."
+
   info "$msg"
 
   # Preserve the requested regional format and keyboard layout.
@@ -1073,33 +1245,17 @@ fallbackEnglish() {
   # still locate the same image, but use English installation media.
   LANGUAGE="en"
 
-  if ! rm -f -- "$iso"; then
-    error "Failed to remove ISO file \"$iso\" !"
-    return 1
-  fi
+  removeImage "$iso" || return
 
   downloadImage "$iso" "$version" "$LANGUAGE"
 }
 
-downloadImage() {
+validDownload() {
 
-  local iso="$1"
-  local version="$2"
-  local lang="$3"
-  local requested="$version"
-  local tried="n"
-  local success="n"
-  local seconds="5"
-  local detected="$DETECTED"
-  local url sum size base desc web_desc language i
+  local version="$1"
 
-  if [[ "${version,,}" == "http"* ]]; then
-
-    base=$(basename "$iso")
-    desc=$(fromFile "$base")
-    web_desc="$desc"
-
-    tryDownload "$iso" "$version" "" "" "" "$desc" "$seconds" "$web_desc" && return 0
+  if [ -z "$version" ]; then
+    error "Cannot download a Windows image without a version!"
     return 1
   fi
 
@@ -1107,6 +1263,36 @@ downloadImage() {
     error "Invalid VERSION specified, value \"$version\" is not recognized!"
     return 1
   fi
+
+  return 0
+}
+
+downloadImage() {
+
+  local iso="$1"
+  local version="$2"
+  local lang="$3"
+
+  local requested="$version"
+  local tried="n" success="n" seconds="5"
+  local i url sum size base language desc web_desc rc
+
+  if isURL "$version"; then
+
+    base=$(basename "$iso")
+    desc=$(fromFile "$base")
+    web_desc="$desc"
+
+    tryDownload "$iso" "$version" "" "" "$desc" "$seconds" "$web_desc" || {
+      rc=$?
+      error "Failed to download the Windows image from the specified URL!"
+      return "$rc"
+    }
+
+    return 0
+  fi
+
+  validDownload "$version" || return 1
 
   desc=$(printVariant "$version" "" "Y")
   web_desc=$(printVariant "$version" "")
@@ -1116,17 +1302,21 @@ downloadImage() {
     language=$(getLanguage "$lang" "desc")
 
     if ! validVersion "$version" "$lang"; then
+
       desc=$(printEdition "$version" "$desc" "Y")
       web_desc=$(printEdition "$version" "$web_desc")
       desc+=" in $language"
 
-      fallbackEnglish "$iso" "$version" "$lang" "$desc" "$web_desc" && return 0
-      return 1
+      fallbackEnglish "$iso" "$version" "$lang" "$desc" || return
+      return 0
+
     fi
 
     desc+=" in $language"
   fi
 
+  # Prefer a live Microsoft URL and retry link generation once before moving
+  # on to ESD catalogs or mirrors.
   if isMido "$version" "$lang"; then
 
     tried="y"
@@ -1135,13 +1325,21 @@ downloadImage() {
     if getWindows "$version" "$lang" "$desc" "$web_desc"; then
       success="y"
     else
-      delay "$seconds"
-      getWindows "$version" "$lang" "$desc" "$web_desc" && success="y"
+      rc=$?
+      (( rc == 1 )) || return "$rc"
+
+      delay "$seconds" || return
+
+      if getWindows "$version" "$lang" "$desc" "$web_desc"; then
+        success="y"
+      else
+        rc=$?
+        (( rc == 1 )) || return "$rc"
+      fi
     fi
 
     if [[ "$success" == "y" ]]; then
 
-      detected=$(getMidoDetected "$version" "$MIDO_SOURCE" "$DETECTED")
       url=$(getMido "$version" "$lang" "")
 
       sum=""
@@ -1158,16 +1356,24 @@ downloadImage() {
         download_desc+=" using a static link"
       fi
 
-      if tryDownload "$iso" "$MIDO_URL" "$sum" "$size" "$lang" "$download_desc" "$seconds" "$web_desc"; then
-        # Commit the candidate only after the image was downloaded and verified.
-        DETECTED="$detected"
+      if tryDownload "$iso" "$MIDO_URL" "$sum" "$size" "$download_desc" "$seconds" "$web_desc"; then
         return 0
+      else
+        rc=$?
+        (( rc == 1 || rc == 2 )) || return "$rc"
       fi
 
     fi
   fi
 
-  if switchEdition version; then
+  # If an evaluation version was requested, switch to the 
+  # normal edition since none of our mirrors provide those.
+  if [[ "${version,,}" == *"-eval" ]]; then
+
+    version="${version::-5}"
+    validDownload "$version" || return 1
+
+    [ -n "$DETECTED" ] || DETECTED="$version"
 
     desc=$(printVariant "$DETECTED" "" "Y")
     web_desc=$(printVariant "$DETECTED" "")
@@ -1190,16 +1396,28 @@ downloadImage() {
     if getESD "$TMP/esd" "$version" "$lang" "$desc"; then
       success="y"
     else
-      delay "$seconds"
-      getESD "$TMP/esd" "$version" "$lang" "$desc" && success="y"
+      rc=$?
+      (( rc == 1 )) || return "$rc"
+
+      if getESD "$TMP/esd" "$version" "$lang" "$desc" "wor"; then
+        success="y"
+      else
+        rc=$?
+        (( rc == 1 )) || return "$rc"
+      fi
     fi
 
     if [[ "$success" == "y" ]]; then
 
+      # Standalone ESD media requires a different extraction path, so expose
+      # its real extension through the active ISO variable.
       ISO="${ISO%.*}.esd"
 
-      if tryDownload "$ISO" "$ESD" "$ESD_SUM" "$ESD_SIZE" "$lang" "$desc" "$seconds" "$web_desc"; then
+      if tryDownload "$ISO" "$ESD" "$ESD_SUM" "$ESD_SIZE" "$desc" "$seconds" "$web_desc"; then
         return 0
+      else
+        rc=$?
+        (( rc == 1 || rc == 2 )) || return "$rc"
       fi
 
       ISO="$iso"
@@ -1207,7 +1425,7 @@ downloadImage() {
     fi
   fi
 
-  for ((i=1;i<=MIRRORS;i++)); do
+  for ((i=1; i<=MIRRORS; i++)); do
 
     url=$(getLink "$i" "$version" "$lang")
 
@@ -1221,15 +1439,26 @@ downloadImage() {
       size=$(getSize "$i" "$version" "$lang")
       sum=$(getHash "$i" "$version" "$lang")
 
-      tryDownload "$iso" "$url" "$sum" "$size" "$lang" "$desc" "$seconds" "$web_desc" && return 0
+      if tryDownload "$iso" "$url" "$sum" "$size" "$desc" "$seconds" "$web_desc"; then
+        return 0
+      else
+        rc=$?
+        (( rc == 1 || rc == 2 )) || return "$rc"
+      fi
 
     fi
+
   done
 
   if [[ "${lang,,}" != "en" && "${lang,,}" != "en-"* ]]; then
-    if fallbackEnglish "$iso" "$requested" "$lang" "$desc" "$web_desc"; then
-      return 0
-    fi
+    fallbackEnglish "$iso" "$requested" "$lang" "$desc" || return
+    return 0
+  fi
+
+  if [[ "$tried" == "n" ]]; then
+    error "No download method is available for $desc!"
+  else
+    error "All download methods failed for $desc!"
   fi
 
   return 1
